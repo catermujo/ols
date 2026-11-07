@@ -7,32 +7,39 @@ import "core:slice"
 import "core:strings"
 
 Printer :: struct {
-	string_builder:       strings.Builder,
-	config:               Config,
-	comments:             [dynamic]^ast.Comment_Group,
-	comments_option:      map[int]Line_Suffix_Option,
-	latest_comment_index: int,
-	allocator:            mem.Allocator,
-	file:                 ^ast.File,
-	source_position:      tokenizer.Pos,
-	last_source_position: tokenizer.Pos,
-	skip_semicolon:       bool,
-	current_line_index:   int,
-	last_line_index:      int,
-	document:             ^Document,
-	indentation:          string,
-	newline:              string,
-	indentation_width:    int,
-	disabled_lines:       map[int]Disabled_Info,
-	disabled_until_line:  int,
-	group_modes:          map[string]Document_Group_Mode,
-	force_statement_fit:  bool,
-	src:                  string,
-	errored_out:          bool,
-	render_line:          int, //Output line counter, used to group aligned comments.
-	line_indentation:     int, //Indentation depth of the current line.
-	trailing_comments:    [dynamic]Trailing_Comment_Record,
-	constant_alignment:   map[int]int,
+	string_builder:        strings.Builder,
+	config:                Config,
+	comments:              [dynamic]^ast.Comment_Group,
+	comments_option:       map[int]Line_Suffix_Option,
+	comments_indent_group: map[int]Comment_Indent_Group, // DUMBAI: Keep outermost nested owner and latest same-line block.
+	latest_comment_index:  int,
+	allocator:             mem.Allocator,
+	file:                  ^ast.File,
+	source_position:       tokenizer.Pos,
+	last_source_position:  tokenizer.Pos,
+	skip_semicolon:        bool,
+	current_line_index:    int,
+	last_line_index:       int,
+	document:              ^Document,
+	indentation:           string,
+	newline:               string,
+	indentation_width:     int,
+	disabled_lines:        map[int]Disabled_Info,
+	disabled_until_line:   int,
+	group_modes:           map[string]Document_Group_Mode,
+	force_statement_fit:   bool,
+	src:                   string,
+	errored_out:           bool,
+	render_line:           int, //Output line counter, used to group aligned comments.
+	line_indentation:      int, //Indentation depth of the current line.
+	trailing_comments:     [dynamic]Trailing_Comment_Record,
+	constant_alignment:    map[int]int,
+}
+
+Comment_Indent_Group :: struct {
+	group_id:     string,
+	start_offset: int,
+	end_offset:   int,
 }
 
 Disabled_Info :: struct {

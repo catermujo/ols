@@ -109,9 +109,14 @@ visit_comment :: proc(p: ^Printer, comment: tokenizer.Token) -> (int, ^Document)
 			p.source_position = comment.pos
 			if comment_option, exist := p.comments_option[int(comment.pos.line)]; exist && comment_option == .Indent {
 				delete_key(&p.comments_option, int(comment.pos.line))
+				indentation := text(p.indentation)
+				if indent_group, has_group := p.comments_indent_group[int(comment.pos.line)]; has_group {
+					delete_key(&p.comments_indent_group, int(comment.pos.line))
+					indentation = if_break_or_document(empty(), indentation, indent_group.group_id)
+				}
 				return newlines_before_comment, cons_with_nopl(
 					document,
-					cons(text(p.indentation), line_suffix(comment.text, alignable = true)),
+					cons(indentation, line_suffix(comment.text, alignable = true)),
 				)
 			} else {
 				return newlines_before_comment, cons_with_nopl(document, line_suffix(comment.text, alignable = true))
@@ -1008,21 +1013,35 @@ visit_stmt :: proc(
 
 		// Odin requires a `do` body to share a line with its control header. Convert
 		// only when the header group breaks, keeping short headers in `do` form.
+		begin_brace := empty()
+		braces_group_id := ""
 		if !uses_do {
-			document = cons(document, visit_begin_brace(p, v.pos, block_type))
+			begin_brace = visit_begin_brace(p, v.pos, block_type)
+		} else if do_group_id != "" {
+			begin_brace = visit_begin_brace(p, v.pos, block_type)
+			// A trailing comment follows the closing brace, which ends this line only while
+			// the converted block stays on one line.
+			braces_group_id = strings.concatenate({do_group_id, "_braces"})
+			line := int(v.pos.line)
+			candidate := Comment_Indent_Group {
+				group_id     = braces_group_id,
+				start_offset = int(v.pos.offset),
+				end_offset   = int(v.end.offset),
+			}
+			if owner, exists := p.comments_indent_group[line];
+			   !exists ||
+			   candidate.end_offset > owner.end_offset ||
+			   (candidate.end_offset == owner.end_offset && candidate.start_offset < owner.start_offset) {
+				p.comments_indent_group[line] = candidate
+			}
+		}
+
+		if !uses_do {
+			document = cons(document, begin_brace)
 			if p.config.space_single_line_blocks && is_single_line {
 				document = cons(document, break_with_no_newline())
 			}
-		} else if do_group_id != "" {
-			begin_brace := visit_begin_brace(p, v.pos, block_type)
-			if p.config.space_single_line_blocks && is_single_line {
-				begin_brace = cons(begin_brace, break_with_no_newline())
-			}
-			document = cons(
-				document,
-				if_break_or_document(begin_brace, cons(text("do"), break_with(" ", false)), do_group_id),
-			)
-		} else {
+		} else if do_group_id == "" {
 			document = cons(document, text("do"), break_with(" ", false))
 		}
 
@@ -1038,19 +1057,35 @@ visit_stmt :: proc(
 
 		if block_type == .Switch_Stmt && !p.config.indent_cases {
 			document = cons(document, block, comment_end)
-		} else if uses_do {
-			if do_group_id != "" {
-				document = cons(
-					document,
-					if_break_or_document(
-						nest(cons(block, comment_end)),
-						cons(block, comment_end),
-						do_group_id,
+		} else if uses_do && do_group_id != "" {
+			// The header group breaks when the flat `do` body does not fit after it. The
+			// converted block stays on one line only when it fits there. Otherwise its body
+			// moves onto its own lines in the enclosing mode, as in a block written with
+			// braces, so a second run formats it the same way.
+			body := cons(block, comment_end)
+			end_brace := visit_end_brace(p, v.end)
+			spacing := " " if p.config.space_single_line_blocks else ""
+			one_line := cons(text(spacing), nest(body), text(spacing), end_brace)
+			braced := cons(
+				begin_brace,
+				enforce_break(
+					group(
+						if_break_or_document(empty(), one_line, braces_group_id),
+						Document_Group_Options{id = braces_group_id},
 					),
-				)
-			} else {
-				document = cons(document, cons(block, comment_end))
-			}
+				),
+				if_break_or_document(
+					cons(nest(cons(newline(1), body)), newline(1), end_brace),
+					empty(),
+					braces_group_id,
+				),
+			)
+			document = cons(
+				document,
+				if_break_or_document(braced, cons(text("do"), break_with(" ", false), body), do_group_id),
+			)
+		} else if uses_do {
+			document = cons(document, block, comment_end)
 		} else {
 			document = cons(document, nest(cons(block, comment_end)))
 		}
@@ -1060,12 +1095,6 @@ visit_stmt :: proc(
 				document = cons(document, break_with_no_newline())
 			}
 			document = cons(document, visit_end_brace(p, v.end))
-		} else if do_group_id != "" {
-			end_brace := visit_end_brace(p, v.end)
-			if p.config.space_single_line_blocks && is_single_line {
-				end_brace = cons(break_with_no_newline(), end_brace)
-			}
-			document = cons(document, if_break_or_document(end_brace, empty(), do_group_id))
 		}
 	case ^ast.If_Stmt:
 		if_do_group_id :=
@@ -1123,17 +1152,17 @@ visit_stmt :: proc(
 		set_source_position(p, v.body.end)
 
 		if v.else_stmt != nil {
-			else_on_newline :=
-				p.config.brace_style == .Allman ||
-				p.config.brace_style == .Stroustrup ||
-				(!p.config.convert_do && block_uses_do(v.body))
+			else_on_newline := p.config.brace_style == .Allman || p.config.brace_style == .Stroustrup
 			if else_on_newline {
 				document = cons(document, newline(1))
+			} else if if_do_group_id != "" {
+				// A `do` body needs `else` on the next line. A converted block takes it after the brace.
+				document = cons(document, if_break_or_document(text(" "), newline(1), if_do_group_id))
 			}
 
 			set_source_position(p, v.else_stmt.pos)
 
-			if else_on_newline {
+			if else_on_newline || if_do_group_id != "" {
 				document = cons(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
 			} else {
 				document = cons_with_opl(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
@@ -1399,19 +1428,17 @@ visit_stmt :: proc(
 		set_source_position(p, v.body.end)
 
 		if v.else_stmt != nil {
-			// A `do` body has no closing brace, so an `else` on the same line is not valid Odin.
-			// If_Stmt already does this.
-			else_on_newline :=
-				p.config.brace_style == .Allman ||
-				p.config.brace_style == .Stroustrup ||
-				(!p.config.convert_do && block_uses_do(v.body))
+			else_on_newline := p.config.brace_style == .Allman || p.config.brace_style == .Stroustrup
 			if else_on_newline {
 				document = cons(document, newline(1))
+			} else if when_do_group_id != "" {
+				// A `do` body needs `else` on the next line. A converted block takes it after the brace.
+				document = cons(document, if_break_or_document(text(" "), newline(1), when_do_group_id))
 			}
 
 			set_source_position(p, v.else_stmt.pos)
 
-			if else_on_newline {
+			if else_on_newline || when_do_group_id != "" {
 				document = cons(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
 			} else {
 				document = cons_with_nopl(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))

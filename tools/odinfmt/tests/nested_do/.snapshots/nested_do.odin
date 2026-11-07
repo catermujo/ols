@@ -14,11 +14,15 @@ main :: proc() {
 	adapter: Adapter
 	inviscid := true
 
-	if inviscid { for material in adapter.materials[:adapter.component_count] do if material.dynamic_viscosity != 0 do inviscid = false }
+	if inviscid {
+		for material in adapter.materials[:adapter.component_count] do if material.dynamic_viscosity != 0 do inviscid = false
+	}
 
 	if inviscid do for material in adapter.materials do if material.dynamic_viscosity != 0 do inviscid = false
 
-	when ODIN_DEBUG { for material in adapter.materials[:adapter.component_count] do when ODIN_OS == .Darwin do inviscid = false }
+	when ODIN_DEBUG {
+		for material in adapter.materials[:adapter.component_count] do when ODIN_OS == .Darwin do inviscid = false
+	}
 
 	for i := 0;
 	    i < adapter.component_count * adapter.component_count * adapter.component_count;

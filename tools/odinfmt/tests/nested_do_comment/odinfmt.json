@@ -1,0 +1,10 @@
+{
+	"character_width": 72,
+	"tabs": false,
+	"spaces": 4,
+	"tabs_width": 4,
+	"newline_style": "LF",
+	"brace_style": "_1TBS",
+	"space_single_line_blocks": true,
+	"align_comments": true
+}
