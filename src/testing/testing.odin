@@ -824,7 +824,12 @@ expect_reference_locations :: proc(
 	setup(src)
 	defer teardown(src)
 
-	locations, got_references := server.get_references(src.document, cursor, include_declaration = include_declaration)
+	locations, got_references := server.get_references(
+		src.document,
+		cursor,
+		include_declaration = include_declaration,
+		config = &src.config,
+	)
 	if !got_references && len(expect_locations) > 0 {
 		log.error("No references found.")
 		return
@@ -883,6 +888,27 @@ expect_prepare_rename_range :: proc(t: ^testing.T, src: ^Source, expect_range: c
 
 	if !ok {
 		log.error("Received: %v\n", range)
+	}
+}
+
+expect_rename_text :: proc(t: ^testing.T, src: ^Source, new_text, expect_text: string) {
+	spall.trace(#procedure)
+
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	workspace, ok := server.get_rename(src.document, new_text, cursor, &src.config)
+	if !ok {
+		log.error("Failed to get rename workspace edit")
+		return
+	}
+
+	edits := workspace.changes[src.document.uri.uri] or_else nil
+	text := apply_text_edits(edits, string(src.document.text))
+	if text != expect_text {
+		log.errorf("Expected renamed text:\n%s\n\nReceived:\n%s", expect_text, text)
 	}
 }
 

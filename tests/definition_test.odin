@@ -1,10 +1,59 @@
 package tests
 
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 
 import "src:common"
 
 import test "src:testing"
+
+@(test)
+definition_in_open_conditional_file :: proc(t: ^testing.T) {
+	allocated_defines := common.config.profile.defines == nil
+	if allocated_defines {
+		common.config.profile.defines = make(map[string]string)
+	}
+	previous, had_previous := common.config.profile.defines["EDITOR"]
+	common.config.profile.defines["EDITOR"] = "false"
+	defer {
+		if had_previous {
+			common.config.profile.defines["EDITOR"] = previous
+		} else {
+			delete_key(&common.config.profile.defines, "EDITOR")
+		}
+		if allocated_defines {
+			delete(common.config.profile.defines)
+			common.config.profile.defines = nil
+		}
+	}
+
+	source := test.Source {
+		main = `#+when EDITOR
+package test
+UI :: struct {
+    tweak_section: int,
+}
+main :: proc() {
+    switch g.debug.ui.twea{*}k_section {
+    case 0:
+    }
+}
+`,
+		files = {
+			{"state.odin", `package test
+Debug :: struct {ui: UI}
+State :: struct {debug: Debug}
+g: ^State
+`},
+		},
+	}
+
+	location := common.Location {
+		range = {start = {line = 3, character = 4}, end = {line = 3, character = 17}},
+	}
+	test.expect_definition_locations(t, &source, {location})
+}
 
 @(test)
 ast_goto_bit_set_comp_literal :: proc(t: ^testing.T) {
@@ -26,6 +75,30 @@ ast_goto_bit_set_comp_literal :: proc(t: ^testing.T) {
 		range = {start = {line = 2, character = 3}, end = {line = 2, character = 11}},
 	}
 
+	test.expect_definition_locations(t, &source, {location})
+}
+
+@(test)
+ast_goto_identifier_inside_with :: proc(t: ^testing.T) {
+	source := test.Source{
+		main = `package test
+cleanup :: proc() {}
+@(deferred_none = cleanup)
+scoped :: proc() {}
+target :: proc() {}
+main :: proc() {
+	with scoped() {
+		local := target
+		local()
+		tar{*}get()
+	}
+}
+`,
+	}
+
+	location := common.Location{
+		range = {start = {line = 4, character = 0}, end = {line = 4, character = 6}},
+	}
 	test.expect_definition_locations(t, &source, {location})
 }
 
@@ -908,4 +981,330 @@ ast_goto_range_over_string_literal_variable :: proc(t: ^testing.T) {
 	}
 
 	test.expect_definition_locations(t, &source, {location})
+}
+
+@(test)
+ast_goto_alias_skip :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+Target :: struct {}
+Alias :: Target
+Chain :: Alias
+main :: proc() {
+x := Ch{*}ain{}
+}
+`,
+		config = {enable_definition_skip_aliases = true},
+	}
+	test.expect_definition_locations(t, &source, {{range = {{line = 1, character = 0}, {line = 1, character = 6}}}})
+}
+
+@(test)
+ast_goto_alias_skip_disabled :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+Target :: struct {}
+Alias :: Target
+Chain :: Alias
+main :: proc() {
+x := Ch{*}ain{}
+}
+`,
+	}
+	test.expect_definition_locations(t, &source, {{range = {{line = 3, character = 0}, {line = 3, character = 5}}}})
+}
+
+@(test)
+ast_goto_alias_skip_respects_local_shadow :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+Target :: struct {}
+Alias :: Target
+main :: proc() {
+Alias := 1
+_ = Al{*}ias
+}
+`,
+		config = {enable_definition_skip_aliases = true},
+	}
+	test.expect_definition_locations(t, &source, {{range = {{line = 4, character = 0}, {line = 4, character = 5}}}})
+}
+
+@(test)
+ast_goto_alias_skip_respects_field_shadow :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+Target :: struct {}
+Alias :: Target
+State :: struct {
+Alias: int
+}
+main :: proc() {
+s: State
+_ = s.Al{*}ias
+}
+`,
+		config = {enable_definition_skip_aliases = true},
+	}
+	test.expect_definition_locations(t, &source, {{range = {{line = 4, character = 0}, {line = 4, character = 5}}}})
+}
+
+@(test)
+ast_goto_imported_alias_skip :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+import dep "dep"
+main :: proc() {
+x := dep.Al{*}ias{}
+}
+`,
+		packages = {{
+			pkg = "dep",
+			source = `package dep
+Target :: struct {}
+Alias :: Target
+`,
+		}},
+		config = {enable_definition_skip_aliases = true},
+	}
+	test.expect_definition_locations(t, &source, {{
+		uri = "file://test/dep/package.odin",
+		range = {{line = 1, character = 0}, {line = 1, character = 6}},
+	}})
+}
+
+@(test)
+ast_goto_reexported_alias_skip :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+import dep "dep"
+main :: proc() {
+x := dep.Al{*}ias{}
+}
+`,
+		packages = {
+			{pkg = "dep/base", source = `package base
+Target :: struct {}
+`},
+			{pkg = "dep", source = `package dep
+import "base"
+Alias :: base.Target
+`},
+		},
+		config = {enable_definition_skip_aliases = true},
+	}
+	test.expect_definition_locations(t, &source, {{
+		uri = "file://test/dep/base/package.odin",
+		range = {{line = 1, character = 0}, {line = 1, character = 6}},
+	}})
+}
+
+@(test)
+ast_goto_alias_skip_stops :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+Target :: struct {}
+Distinct :: distinct Target
+main :: proc() {
+a := Di{*}stinct{}
+}
+`,
+		config = {enable_definition_skip_aliases = true},
+	}
+	test.expect_definition_locations(t, &source, {{range = {{line = 2, character = 0}, {line = 2, character = 8}}}})
+}
+
+@(test)
+ast_goto_alias_skip_unresolved :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+Alias :: Missing
+main :: proc() {
+x := Al{*}ias{}
+}
+`,
+		config = {enable_definition_skip_aliases = true},
+	}
+	test.expect_definition_locations(t, &source, {{range = {{line = 1, character = 0}, {line = 1, character = 5}}}})
+}
+
+@(test)
+ast_goto_alias_skip_cycle :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+Cycle_A :: Cycle_B
+Cycle_B :: Cycle_A
+main :: proc() {
+x := Cy{*}cle_A{}
+}
+`,
+		config = {enable_definition_skip_aliases = true},
+	}
+	test.expect_definition_locations(t, &source, {{range = {{line = 1, character = 0}, {line = 1, character = 7}}}})
+}
+
+@(test)
+
+ast_goto_proc_default_implicit_enum_member :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+My_Enum :: enum {One, Two, Three, Four}
+my_fn :: proc(my_enum: My_Enum = .Fo{*}ur) {}
+`,
+	}
+	test.expect_definition_locations(t, &source, {{
+		range = {{line = 1, character = 34}, {line = 1, character = 38}},
+	}})
+}
+
+@(test)
+ast_goto_nested_inline_struct_field_keeps_metadata :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+State :: struct {
+	font: struct {
+		using _: struct {pad: int},
+		ctx: rawptr,
+	},
+}
+g: State
+main :: proc() {
+	_ = g.font.ct{*}x
+}
+`,
+	}
+	test.expect_definition_locations(t, &source, {{
+		range = {{line = 4, character = 2}, {line = 4, character = 5}},
+	}})
+}
+
+@(test)
+ast_goto_package_config_field_keeps_decl_range :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+import sdl "sdl3"
+when sdl.MIX{*}ER {}
+`,
+		packages = {{
+			pkg = "sdl3",
+			source = `package sdl3
+MIXER :: #config(SDL3_MIXER, false)
+`,
+		}},
+	}
+	test.expect_definition_locations(t, &source, {{
+		uri = "file://test/sdl3/package.odin",
+		range = {{line = 1, character = 0}, {line = 1, character = 5}},
+	}})
+}
+
+@(test)
+ast_goto_imported_distinct_type_keeps_decl_range :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+import "msdf"
+USE_MSDF :: #config(USE_MSDF, false)
+when USE_MSDF {
+	MSDF_Font_Handle :: msdf.FontHand{*}le
+}
+`,
+		packages = {{
+			pkg = "msdf",
+			source = `package msdf
+FontHandle :: distinct rawptr
+`,
+		}},
+	}
+	test.expect_definition_locations(t, &source, {{
+		uri = "file://test/msdf/package.odin",
+		range = {{line = 1, character = 0}, {line = 1, character = 10}},
+	}})
+}
+
+@(test)
+ast_goto_foreign_inline_enum_member_uses_foreign_lines :: proc(t: ^testing.T) {
+	builder := strings.builder_make(context.temp_allocator)
+	strings.write_string(&builder, "package dep\n\n")
+	for i in 0 ..< 80 {
+		fmt.sbprint(&builder, "pad_", i, " :: ", i, "\n", sep = "")
+	}
+	strings.write_string(&builder, "Thing :: struct {\n\tkind: enum {\n\t\t\t\t\t\t\t\t\t\tAlpha,\n\t},\n}\n")
+	source := test.Source {
+		main = `package test
+import dep "dep"
+main :: proc() {
+	t: dep.Thing
+	t.kind = .Al{*}pha
+}
+`,
+		packages = {{pkg = "dep", source = strings.to_string(builder)}},
+	}
+	test.expect_definition_locations(t, &source, {{
+		uri = "file://test/dep/package.odin",
+		range = {{line = 84, character = 10}, {line = 84, character = 15}},
+	}})
+}
+
+@(test)
+ast_goto_cross_file_using_field_keeps_source_uri :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+use :: proc() {
+	g.pip{*}e
+}
+`,
+		files = {{
+			name = "state.odin",
+			source = `package test
+GFX :: struct {pipe: int}
+State :: struct {using _: GFX}
+g: ^State
+`,
+		}},
+	}
+	test.expect_definition_locations(t, &source, {{
+		uri = "file://test/state.odin",
+		range = {{line = 1, character = 15}, {line = 1, character = 19}},
+	}})
+}
+
+@(test)
+ast_goto_implicit_enum_through_imported_alias :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+import dep "dep"
+Alias :: dep.My_Enum
+value: Alias = .Fo{*}ur
+`,
+		packages = {{
+			pkg = "dep",
+			source = `package dep
+My_Enum :: enum {One, Four}
+`,
+		}},
+	}
+	test.expect_definition_locations(t, &source, {{
+		uri = "file://test/dep/package.odin",
+		range = {{line = 1, character = 22}, {line = 1, character = 26}},
+	}})
+}
+
+@(test)
+ast_goto_local_declared_by_with :: proc(t: ^testing.T) {
+	source := test.Source{
+		main = `package test
+cleanup :: proc(_: proc()) {}
+@(deferred_out = cleanup)
+scoped :: proc() -> proc() { return target }
+target :: proc() {}
+main :: proc() {
+	with local := scoped() {
+		loc{*}al()
+	}
+}
+`,
+	}
+	test.expect_definition_locations(t, &source, {{
+		range = {{line = 6, character = 6}, {line = 6, character = 11}},
+	}})
 }

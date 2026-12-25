@@ -81,7 +81,9 @@ Options:
 
 - `enable_fake_methods`: Turn on fake methods completion. This is currently highly experimental and requires client snippet support.
 
-- `enable_overload_resolution`: Enable go-to-definition to resolve overloaded procedures from procedure groups based on call arguments.
+- `enable_overload_resolution`: Enable go-to-definition to resolve overloaded procedures from procedure groups based on call arguments. _(Enabled by default)_
+
+- `enable_definition_skip_aliases`: Make navigation and rename follow direct and chained aliases to their underlying named declaration. _(Enabled by default)_
 
 - `enable_references`: Turns on finding references for a symbol. _(Enabled by default)_
 

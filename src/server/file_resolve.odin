@@ -134,7 +134,14 @@ resolve_entire_file_for_references :: proc(
 
 	symbols = make(SymbolAndNodeMap, 10000, allocator)
 
+	previous_end := 0
 	for decl in document.ast.decls {
+		end := min(int(decl.end.offset) + 1, len(document.ast.src))
+		start := max(0, min(previous_end, end))
+		previous_end = max(previous_end, int(decl.end.offset))
+		if target_name != "" && !strings.contains(document.ast.src[start:end], target_name) {
+			continue
+		}
 		resolve_decl(
 			&position_context,
 			&ast_context,
@@ -207,7 +214,7 @@ local_scope :: proc(data: ^FileResolveData, stmt: ^ast.Stmt) {
 		return
 	}
 
-	data.position_context.position = stmt.end.offset
+	data.position_context.position = int(stmt.end.offset)
 	data.position_context.nested_position = data.position_context.position
 
 	data.ast_context.non_mutable_only = true
@@ -320,7 +327,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 	case ^ast.Implicit_Selector_Expr:
 		data.position_context.implicit = true
 		data.position_context.implicit_selector_expr = n
-		data.position_context.position = n.pos.offset
+		data.position_context.position = int(n.pos.offset)
 		if data.target_name == "" || n.field.name == data.target_name {
 			if symbol, ok := resolve_location_implicit_selector(data.ast_context, data.position_context, n); ok {
 				data.symbols[cast(uintptr)node] = SymbolAndNode {
@@ -384,8 +391,16 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 	case ^ast.Field_Value:
 		data.position_context.field_value = n
 
-		if data.flag != .None && data.position_context.comp_lit != nil {
-			data.position_context.position = n.pos.offset
+		if data.flag != .None && field_value_is_named_call_arg(data.position_context) {
+			if symbol, ok := resolve_location_proc_param_name(data.ast_context, data.position_context); ok {
+				data.symbols[cast(uintptr)node] = SymbolAndNode {
+					node   = n.field,
+					symbol = symbol,
+				}
+			}
+			resolve_node(n.value, data)
+		} else if data.flag != .None && data.position_context.comp_lit != nil {
+			data.position_context.position = int(n.pos.offset)
 
 			if symbol, ok := resolve_location_comp_lit_field(data.ast_context, data.position_context); ok {
 				data.symbols[cast(uintptr)node] = SymbolAndNode {
@@ -394,6 +409,9 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 				}
 			}
 
+			if _, _, ok := unwrap_comp_literal(n.field); ok {
+				resolve_node(n.field, data)
+			}
 			resolve_node(n.value, data)
 		} else if data.flag != .None && data.position_context.call != nil {
 			if symbol, ok := resolve_location_proc_param_name(data.ast_context, data.position_context); ok {
@@ -411,14 +429,15 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		local_scope(data, n.body)
 
 		get_locals_proc_param_and_results(data.ast_context.file, n^, data.ast_context, data.position_context)
+		old_function := data.position_context.function
+		data.position_context.function = n
+		defer data.position_context.function = old_function
 
 		resolve_node(n.type, data)
 
 		for clause in n.where_clauses {
 			resolve_node(clause, data)
 		}
-
-		data.position_context.function = cast(^ast.Proc_Lit)node
 
 		append(&data.position_context.functions, data.position_context.function)
 
@@ -509,12 +528,14 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		resolve_node(n.expr, data)
 	case ^ast.Call_Expr:
 		old_call := data.ast_context.call
+		old_call_arg := data.position_context.call_arg
 
 		data.position_context.call = n
 		data.ast_context.call = n
 
 		defer {
 			data.position_context.call = old_call
+			data.position_context.call_arg = old_call_arg
 		}
 
 		resolve_node(n.expr, data)
@@ -522,7 +543,8 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		data.ast_context.call = old_call
 
 		for arg in n.args {
-			data.position_context.position = arg.pos.offset
+			data.position_context.position = int(arg.pos.offset)
+			data.position_context.call_arg = arg
 			resolve_node(arg, data)
 		}
 	case ^ast.Index_Expr:
@@ -567,6 +589,11 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		resolve_nodes(n.results, data)
 	case ^ast.Defer_Stmt:
 		resolve_node(n.stmt, data)
+	case ^ast.With_Stmt:
+		local_scope(data, n)
+		resolve_node(n.label, data)
+		resolve_node(n.opener, data)
+		resolve_node(n.body, data)
 	case ^ast.Case_Clause:
 		local_scope(data, n)
 		resolve_nodes(n.list, data)
@@ -662,7 +689,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 						symbol = Symbol {
 							range = common.get_token_range(name, string(data.document.text)),
 							uri = strings.clone(
-								common.create_uri(field.pos.file, data.ast_context.allocator).uri,
+								common.create_uri(tokenizer.file_path(field.pos.file), data.ast_context.allocator).uri,
 								data.ast_context.allocator,
 							),
 						},
@@ -689,7 +716,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 					symbol = Symbol {
 						range = common.get_token_range(field, string(data.document.text)),
 						uri = strings.clone(
-							common.create_uri(field.pos.file, data.ast_context.allocator).uri,
+							common.create_uri(tokenizer.file_path(field.pos.file), data.ast_context.allocator).uri,
 							data.ast_context.allocator,
 						),
 					},
@@ -703,7 +730,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 								name = ident.name,
 								range = common.get_token_range(ident, string(data.document.text)),
 								uri = strings.clone(
-									common.create_uri(field.pos.file, data.ast_context.allocator).uri,
+									common.create_uri(tokenizer.file_path(field.pos.file), data.ast_context.allocator).uri,
 									data.ast_context.allocator,
 								),
 							},
@@ -715,7 +742,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 								name = "binary",
 								range = common.get_token_range(binary, string(data.document.text)),
 								uri = strings.clone(
-									common.create_uri(field.pos.file, data.ast_context.allocator).uri,
+									common.create_uri(tokenizer.file_path(field.pos.file), data.ast_context.allocator).uri,
 									data.ast_context.allocator,
 								),
 							},
@@ -753,7 +780,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 				symbol = Symbol {
 					range = common.get_token_range(n.name, string(data.document.text)),
 					uri = strings.clone(
-						common.create_uri(n.pos.file, data.ast_context.allocator).uri,
+						common.create_uri(tokenizer.file_path(n.pos.file), data.ast_context.allocator).uri,
 						data.ast_context.allocator,
 					),
 				},
