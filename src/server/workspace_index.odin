@@ -21,7 +21,7 @@ import "core:time"
 import "src:common"
 
 WORKSPACE_INDEX_CACHE_MAGIC    :: "OLSI"
-WORKSPACE_INDEX_CACHE_VERSION  :: u32(1)
+WORKSPACE_INDEX_CACHE_VERSION  :: u32(2)
 WORKSPACE_INDEX_PROGRESS_TOKEN :: "OLS_WORKSPACE_INDEX"
 
 workspace_index_dir_blacklist :: []string{
@@ -81,6 +81,28 @@ Workspace_Index :: struct {
 workspace_index: Workspace_Index
 
 @(private = "file")
+Cached_External_Collection :: struct {
+	root_path:     string,
+	root_mtime_ns: i64,
+	aliases:       [dynamic]string,
+}
+
+@(private = "file")
+Parse_Job_Context :: struct {
+	discovered:     []Discovered_Odin_File,
+	to_parse:       []int,
+	results:        []Workspace_Index_File,
+	ok_flags:       []bool,
+	next_idx:       int,
+	completed:      int,
+	active_workers: int,
+	collections:    map[string]string,
+	defines:        map[string]string,
+	profile_os:     string,
+	profile_arch:   string,
+}
+
+@(private = "file")
 Discovered_Odin_File :: struct {
 	fullpath:  string,
 	norm_path: string,
@@ -98,6 +120,11 @@ workspace_index_normalize_path :: proc(fullpath: string, allocator := context.te
 }
 
 @(private = "file")
+workspace_index_is_hidden_dir_name :: proc(dir_name: string) -> bool {
+	return len(dir_name) > 0 && dir_name[0] == '.' && dir_name != "." && dir_name != ".."
+}
+
+@(private = "file")
 workspace_index_dir_name_blacklisted :: proc(dir_name: string) -> bool {
 	for blocked in workspace_index_dir_blacklist {
 		if blocked == dir_name {
@@ -105,6 +132,19 @@ workspace_index_dir_name_blacklisted :: proc(dir_name: string) -> bool {
 		}
 	}
 	return false
+}
+
+@(private = "file")
+path_is_within_root :: proc(candidate_norm, root_norm: string) -> bool {
+	cand := strings.trim_right(candidate_norm, "/")
+	root := strings.trim_right(root_norm, "/")
+	if root == "" {
+		return false
+	}
+	if cand == root {
+		return true
+	}
+	return len(cand) > len(root) && strings.has_prefix(cand, root) && cand[len(root)] == '/'
 }
 
 @(private = "file")
@@ -140,7 +180,7 @@ workspace_index_path_is_excluded :: proc(forward_path: string, exclude_paths: []
 @(private = "file")
 workspace_index_should_skip_dir :: proc(forward_path: string, exclude_paths: []string) -> bool {
 	dir_name := filepath.base(forward_path)
-	if workspace_index_dir_name_blacklisted(dir_name) {
+	if workspace_index_is_hidden_dir_name(dir_name) || workspace_index_dir_name_blacklisted(dir_name) {
 		return true
 	}
 	return workspace_index_path_is_excluded(forward_path, exclude_paths)
@@ -212,6 +252,27 @@ workspace_index_file_destroy :: proc(entry: Workspace_Index_File) {
 		delete(sym.name, alloc)
 	}
 	delete(entry.symbols)
+}
+
+@(private = "file")
+cached_external_collection_destroy :: proc(entry: Cached_External_Collection) {
+	alloc := runtime.default_allocator()
+	delete(entry.root_path, alloc)
+	for a in entry.aliases {
+		delete(a, alloc)
+	}
+	delete(entry.aliases)
+}
+
+@(private = "file")
+cached_external_collections_map_destroy :: proc(m: ^map[string]Cached_External_Collection) {
+	alloc := runtime.default_allocator()
+	for k, entry in m^ {
+		cached_external_collection_destroy(entry)
+		delete(k, alloc)
+	}
+	delete(m^)
+	m^ = {}
 }
 
 @(private = "file")
@@ -336,6 +397,29 @@ workspace_index_resolve_import_path :: proc(
 	}
 	full := path.join(elems = {file_dir, inner}, allocator = allocator)
 	return workspace_index_normalize_path(full, allocator), true
+}
+
+@(private = "file")
+workspace_index_extract_imports_from_ast :: proc(
+	file_dir: string,
+	file: ast.File,
+	collections: map[string]string,
+) -> [dynamic]string {
+	alloc := runtime.default_allocator()
+	imports := make([dynamic]string, 0, alloc)
+	if len(file.imports) == 0 {
+		return imports
+	}
+
+	seen := make(map[string]struct{}, len(file.imports), context.temp_allocator)
+	for imp in file.imports {
+		if imp == nil do continue
+		imported_pkg, ok := workspace_index_resolve_import_path(file_dir, imp.fullpath, collections, context.temp_allocator)
+		if !ok || imported_pkg in seen do continue
+		seen[imported_pkg] = {}
+		append(&imports, strings.clone(imported_pkg, alloc))
+	}
+	return imports
 }
 
 @(private = "file")
@@ -537,8 +621,6 @@ build_index_entry_from_source :: proc(
 		return entry
 	}
 
-	entry.imports = workspace_index_extract_imports(pkg_dir, norm_path, src, collections)
-
 	parse_alloc := virtual.arena_allocator(parse_arena)
 	prev_alloc := context.allocator
 	prev_temp := context.temp_allocator
@@ -555,7 +637,10 @@ build_index_entry_from_source :: proc(
 	}
 	p := parser.Parser{flags = {.Optional_Semicolons}}
 	if parser.parse_file(&p, &file) && file.syntax_error_count == 0 {
+		entry.imports = workspace_index_extract_imports_from_ast(pkg_dir, file, collections)
 		entry.symbols = extract_workspace_index_symbols(file, src)
+	} else {
+		entry.imports = workspace_index_extract_imports(pkg_dir, norm_path, src, collections)
 	}
 	return entry
 }
@@ -641,41 +726,47 @@ read_str_le :: proc(data: []u8, pos: ^int, allocator: runtime.Allocator) -> (str
 }
 
 @(private = "file")
-workspace_index_load_cache :: proc(cache_path: string) -> map[string]Workspace_Index_File {
+workspace_index_load_cache :: proc(cache_path: string) -> (
+	map[string]Workspace_Index_File,
+	map[string]Cached_External_Collection,
+	bool,
+) {
 	alloc := runtime.default_allocator()
 	result := make(map[string]Workspace_Index_File, 0, alloc)
+	ext_collections := make(map[string]Cached_External_Collection, 0, alloc)
 	if cache_path == "" {
-		return result
+		return result, ext_collections, false
 	}
 
 	data, err := os.read_entire_file(cache_path, alloc)
 	if err != nil {
-		return result
+		return result, ext_collections, false
 	}
 	defer delete(data, alloc)
 
-	if len(data) < 12 {
-		return result
+	if len(data) < 16 {
+		return result, ext_collections, false
 	}
 	if string(data[:4]) != WORKSPACE_INDEX_CACHE_MAGIC {
-		return result
+		return result, ext_collections, false
 	}
 
 	pos := 4
 	version, ok := read_u32_le(data, &pos)
 	if !ok || version != WORKSPACE_INDEX_CACHE_VERSION {
-		return result
+		return result, ext_collections, false
 	}
 	file_count, count_ok := read_u32_le(data, &pos)
 	if !count_ok {
-		return result
+		return result, ext_collections, false
 	}
 
 	for _ in 0 ..< file_count {
 		file_path, path_ok := read_str_le(data, &pos, alloc)
 		if !path_ok {
 			workspace_index_files_map_destroy(&result)
-			return make(map[string]Workspace_Index_File, 0, alloc)
+			cached_external_collections_map_destroy(&ext_collections)
+			return make(map[string]Workspace_Index_File, 0, alloc), make(map[string]Cached_External_Collection, 0, alloc), false
 		}
 		mtime_ns, mtime_ok := read_i64_le(data, &pos)
 		size, size_ok := read_i64_le(data, &pos)
@@ -686,7 +777,8 @@ workspace_index_load_cache :: proc(cache_path: string) -> map[string]Workspace_I
 			delete(file_path, alloc)
 			delete(pkg_dir, alloc)
 			workspace_index_files_map_destroy(&result)
-			return make(map[string]Workspace_Index_File, 0, alloc)
+			cached_external_collections_map_destroy(&ext_collections)
+			return make(map[string]Workspace_Index_File, 0, alloc), make(map[string]Cached_External_Collection, 0, alloc), false
 		}
 
 		entry := Workspace_Index_File{
@@ -752,7 +844,8 @@ workspace_index_load_cache :: proc(cache_path: string) -> map[string]Workspace_I
 			workspace_index_file_destroy(entry)
 			delete(file_path, alloc)
 			workspace_index_files_map_destroy(&result)
-			return make(map[string]Workspace_Index_File, 0, alloc)
+			cached_external_collections_map_destroy(&ext_collections)
+			return make(map[string]Workspace_Index_File, 0, alloc), make(map[string]Cached_External_Collection, 0, alloc), false
 		}
 
 		if old, exists := result[file_path]; exists {
@@ -764,15 +857,76 @@ workspace_index_load_cache :: proc(cache_path: string) -> map[string]Workspace_I
 		}
 	}
 
+	ext_count, ext_count_ok := read_u32_le(data, &pos)
+	if !ext_count_ok {
+		workspace_index_files_map_destroy(&result)
+		cached_external_collections_map_destroy(&ext_collections)
+		return make(map[string]Workspace_Index_File, 0, alloc), make(map[string]Cached_External_Collection, 0, alloc), false
+	}
+
+	for _ in 0 ..< ext_count {
+		col_name, name_ok := read_str_le(data, &pos, alloc)
+		if !name_ok {
+			workspace_index_files_map_destroy(&result)
+			cached_external_collections_map_destroy(&ext_collections)
+			return make(map[string]Workspace_Index_File, 0, alloc), make(map[string]Cached_External_Collection, 0, alloc), false
+		}
+		root_path, root_ok := read_str_le(data, &pos, alloc)
+		root_mtime_ns, mtime_ok := read_i64_le(data, &pos)
+		alias_count, alias_count_ok := read_u32_le(data, &pos)
+		if !root_ok || !mtime_ok || !alias_count_ok {
+			delete(col_name, alloc)
+			delete(root_path, alloc)
+			workspace_index_files_map_destroy(&result)
+			cached_external_collections_map_destroy(&ext_collections)
+			return make(map[string]Workspace_Index_File, 0, alloc), make(map[string]Cached_External_Collection, 0, alloc), false
+		}
+
+		ext_entry := Cached_External_Collection{
+			root_path     = root_path,
+			root_mtime_ns = root_mtime_ns,
+			aliases       = make([dynamic]string, 0, int(min(alias_count, 512)), alloc),
+		}
+		bad := false
+		for _ in 0 ..< alias_count {
+			a, a_ok := read_str_le(data, &pos, alloc)
+			if !a_ok {
+				bad = true
+				break
+			}
+			append(&ext_entry.aliases, a)
+		}
+		if bad {
+			cached_external_collection_destroy(ext_entry)
+			delete(col_name, alloc)
+			workspace_index_files_map_destroy(&result)
+			cached_external_collections_map_destroy(&ext_collections)
+			return make(map[string]Workspace_Index_File, 0, alloc), make(map[string]Cached_External_Collection, 0, alloc), false
+		}
+
+		if old, exists := ext_collections[col_name]; exists {
+			cached_external_collection_destroy(old)
+			ext_collections[col_name] = ext_entry
+			delete(col_name, alloc)
+		} else {
+			ext_collections[col_name] = ext_entry
+		}
+	}
+
 	if pos != len(data) {
 		workspace_index_files_map_destroy(&result)
-		return make(map[string]Workspace_Index_File, 0, alloc)
+		cached_external_collections_map_destroy(&ext_collections)
+		return make(map[string]Workspace_Index_File, 0, alloc), make(map[string]Cached_External_Collection, 0, alloc), false
 	}
-	return result
+	return result, ext_collections, true
 }
 
 @(private = "file")
-workspace_index_save_cache :: proc(cache_path: string, files: map[string]Workspace_Index_File) -> bool {
+workspace_index_save_cache :: proc(
+	cache_path: string,
+	files: map[string]Workspace_Index_File,
+	ext_collections: map[string]Cached_External_Collection,
+) -> bool {
 	if cache_path == "" {
 		return false
 	}
@@ -782,7 +936,7 @@ workspace_index_save_cache :: proc(cache_path: string, files: map[string]Workspa
 		_ = os.make_directory_all(parent)
 	}
 
-	buf := make([dynamic]u8, 0, 1024 + len(files) * 64, alloc)
+	buf := make([dynamic]u8, 0, 1024 + len(files) * 64 + len(ext_collections) * 64, alloc)
 	defer delete(buf)
 
 	append(&buf, ..transmute([]u8)string(WORKSPACE_INDEX_CACHE_MAGIC))
@@ -814,6 +968,17 @@ workspace_index_save_cache :: proc(cache_path: string, files: map[string]Workspa
 		}
 	}
 
+	append_u32_le(&buf, u32(len(ext_collections)))
+	for col_name, ext_entry in ext_collections {
+		append_str_le(&buf, col_name)
+		append_str_le(&buf, ext_entry.root_path)
+		append_i64_le(&buf, ext_entry.root_mtime_ns)
+		append_u32_le(&buf, u32(len(ext_entry.aliases)))
+		for a in ext_entry.aliases {
+			append_str_le(&buf, a)
+		}
+	}
+
 	tmp_path := fmt.tprintf("%s.tmp.%d", cache_path, os.get_pid())
 	if os.write_entire_file(tmp_path, buf[:]) != nil {
 		_ = os.remove(tmp_path)
@@ -827,52 +992,145 @@ workspace_index_save_cache :: proc(cache_path: string, files: map[string]Workspa
 }
 
 @(private = "file")
+workspace_index_stat_mtime_ns :: proc(dir_path: string) -> (i64, bool) {
+	fi, err := os.stat(dir_path, context.temp_allocator)
+	if err != nil {
+		return -1, false
+	}
+	return time.to_unix_nanoseconds(fi.modification_time), true
+}
+
+@(private = "file")
 workspace_index_compute_package_aliases :: proc(
+	roots: []string,
 	collections: map[string]string,
-	skip_hidden: bool,
+	exclude_paths: []string,
+	indexed_files: map[string]Workspace_Index_File,
+	cached_ext: map[string]Cached_External_Collection,
 	defines: map[string]string,
 	profile_os: string,
 	profile_arch: string,
-) -> (map[string][dynamic]string, bool) {
+) -> (
+	map[string][dynamic]string,
+	map[string]Cached_External_Collection,
+	bool,
+	bool,
+) {
 	alloc := runtime.default_allocator()
 	aliases := make(map[string][dynamic]string, len(collections), alloc)
+	next_ext := make(map[string]Cached_External_Collection, len(cached_ext), alloc)
+	ext_dirty := false
+
+	destroy_aliases := proc(m: ^map[string][dynamic]string) {
+		a := runtime.default_allocator()
+		for k, arr in m^ {
+			for s in arr do delete(s, a)
+			delete(arr)
+			delete(k, a)
+		}
+		delete(m^)
+		m^ = {}
+	}
 
 	for collection_name, collection_path in collections {
 		if intrinsics.atomic_load(&workspace_index.stop_requested) {
-			for k, arr in aliases {
-				for a in arr do delete(a, alloc)
-				delete(arr)
-				delete(k, alloc)
+			destroy_aliases(&aliases)
+			cached_external_collections_map_destroy(&next_ext)
+			return {}, {}, false, false
+		}
+
+		norm_col := workspace_index_normalize_path(collection_path, context.temp_allocator)
+		resolved_col := ""
+		if resolved, err := filepath.abs(collection_path, context.temp_allocator); err == nil {
+			resolved_col = workspace_index_normalize_path(resolved, context.temp_allocator)
+		}
+
+		in_workspace := false
+		for root in roots {
+			if path_is_within_root(norm_col, root) || (resolved_col != "" && path_is_within_root(resolved_col, root)) {
+				in_workspace = true
+				break
 			}
-			delete(aliases)
-			return {}, false
 		}
 
 		seen_pkgs := make(map[string]struct{}, 16, context.temp_allocator)
-		resolved_collection := ""
-		if resolved, err := filepath.abs(collection_path, context.temp_allocator); err == nil {
-			resolved_collection = resolved
+		if in_workspace {
+			for _, entry in indexed_files {
+				if entry.ignored || entry.pkg_dir in seen_pkgs {
+					continue
+				}
+				if !path_is_within_root(entry.pkg_dir, norm_col) &&
+				   (resolved_col == "" || !path_is_within_root(entry.pkg_dir, resolved_col)) {
+					continue
+				}
+				seen_pkgs[entry.pkg_dir] = {}
+				if rel, ok := relative_package_path(norm_col, resolved_col, entry.pkg_dir, context.temp_allocator); ok {
+					forward_pkg, _ := filepath.replace_separators(rel, '/', context.temp_allocator)
+					if collection_name not_in aliases {
+						aliases[strings.clone(collection_name, alloc)] = make([dynamic]string, 0, alloc)
+					}
+					arr := &aliases[collection_name]
+					append(arr, strings.clone(forward_pkg, alloc))
+				}
+			}
+			continue
 		}
+
+		root_mtime_ns, stat_ok := workspace_index_stat_mtime_ns(collection_path)
+		if prev, found := cached_ext[collection_name]; found &&
+		   stat_ok &&
+		   prev.root_path == norm_col &&
+		   prev.root_mtime_ns == root_mtime_ns {
+			reused_ext := make([dynamic]string, 0, len(prev.aliases), alloc)
+			reused_out := make([dynamic]string, 0, len(prev.aliases), alloc)
+			for a in prev.aliases {
+				append(&reused_ext, strings.clone(a, alloc))
+				append(&reused_out, strings.clone(a, alloc))
+			}
+			next_ext[strings.clone(collection_name, alloc)] = Cached_External_Collection{
+				root_path     = strings.clone(norm_col, alloc),
+				root_mtime_ns = root_mtime_ns,
+				aliases       = reused_ext,
+			}
+			if len(reused_out) > 0 {
+				aliases[strings.clone(collection_name, alloc)] = reused_out
+			} else {
+				delete(reused_out)
+			}
+			continue
+		}
+
+		ext_dirty = true
+		ext_list := make([dynamic]string, 0, alloc)
+		physical_col, _ := os.get_absolute_path(collection_path, context.temp_allocator)
+		norm_physical_col := workspace_index_normalize_path(physical_col, context.temp_allocator) if physical_col != "" else ""
 
 		w := os.walker_create(collection_path)
 		for info in os.walker_walk(&w) {
 			if intrinsics.atomic_load(&workspace_index.stop_requested) {
 				os.walker_destroy(&w)
-				for k, arr in aliases {
-					for a in arr do delete(a, alloc)
-					delete(arr)
-					delete(k, alloc)
-				}
-				delete(aliases)
-				return {}, false
+				for s in ext_list do delete(s, alloc)
+				delete(ext_list)
+				destroy_aliases(&aliases)
+				cached_external_collections_map_destroy(&next_ext)
+				return {}, {}, false, false
+			}
+			logical_path := workspace_index_normalize_path(info.fullpath, context.temp_allocator)
+			if norm_physical_col != "" && strings.has_prefix(logical_path, norm_physical_col) &&
+			   len(logical_path) > len(norm_physical_col) && logical_path[len(norm_physical_col)] == '/' {
+				logical_path = fmt.tprintf("%s%s", norm_col, logical_path[len(norm_physical_col):])
 			}
 			if info.type == .Directory {
-				if skip_hidden && strings.has_prefix(info.name, ".") {
+				if workspace_index_is_hidden_dir_name(info.name) ||
+				   workspace_index_dir_name_blacklisted(info.name) ||
+				   workspace_index_path_is_excluded(logical_path, exclude_paths) {
 					os.walker_skip_dir(&w)
 				}
 				continue
 			}
 			if filepath.ext(info.name) != ".odin" do continue
+
+			if workspace_index_path_is_excluded(logical_path, exclude_paths) do continue
 
 			dir := filepath.dir(info.fullpath)
 			if dir in seen_pkgs do continue
@@ -883,21 +1141,92 @@ workspace_index_compute_package_aliases :: proc(
 				if ignored do continue
 			}
 			seen_pkgs[strings.clone(dir, context.temp_allocator)] = {}
-			if rel, ok := relative_package_path(collection_path, resolved_collection, dir, context.temp_allocator); ok {
+			if rel, ok := relative_package_path(collection_path, resolved_col, dir, context.temp_allocator); ok {
 				forward_pkg, _ := filepath.replace_separators(rel, '/', context.temp_allocator)
-				key := collection_name
-				if key not_in aliases {
-					owned_key := strings.clone(key, alloc)
-					aliases[owned_key] = make([dynamic]string, 0, alloc)
+				if collection_name not_in aliases {
+					aliases[strings.clone(collection_name, alloc)] = make([dynamic]string, 0, alloc)
 				}
-				arr := &aliases[key]
+				arr := &aliases[collection_name]
 				append(arr, strings.clone(forward_pkg, alloc))
+				append(&ext_list, strings.clone(forward_pkg, alloc))
 			}
 		}
 		os.walker_destroy(&w)
+
+		if stat_ok {
+			next_ext[strings.clone(collection_name, alloc)] = Cached_External_Collection{
+				root_path     = strings.clone(norm_col, alloc),
+				root_mtime_ns = root_mtime_ns,
+				aliases       = ext_list,
+			}
+		} else {
+			for s in ext_list do delete(s, alloc)
+			delete(ext_list)
+		}
 	}
 
-	return aliases, true
+	if !ext_dirty {
+		if len(cached_ext) != len(next_ext) {
+			ext_dirty = true
+		} else {
+			for k in cached_ext {
+				if k not_in next_ext {
+					ext_dirty = true
+					break
+				}
+			}
+		}
+	}
+
+	return aliases, next_ext, ext_dirty, true
+}
+
+@(private = "file")
+workspace_index_parse_worker :: proc(t: ^thread.Thread) {
+	job := cast(^Parse_Job_Context)t.data
+	defer intrinsics.atomic_sub(&job.active_workers, 1)
+	defer free_all(context.temp_allocator)
+
+	alloc := runtime.default_allocator()
+	parse_arena: virtual.Arena
+	if virtual.arena_init_growing(&parse_arena) != nil {
+		return
+	}
+	defer virtual.arena_destroy(&parse_arena)
+
+	total := len(job.to_parse)
+	for {
+		if intrinsics.atomic_load(&workspace_index.stop_requested) {
+			return
+		}
+		slot := intrinsics.atomic_add(&job.next_idx, 1)
+		if slot >= total {
+			return
+		}
+		d := job.discovered[job.to_parse[slot]]
+		data, err := os.read_entire_file(d.fullpath, alloc)
+		if err != nil {
+			intrinsics.atomic_add(&job.completed, 1)
+			continue
+		}
+		virtual.arena_free_all(&parse_arena)
+		entry := build_index_entry_from_source(
+			d.norm_path,
+			string(data),
+			d.mtime_ns,
+			d.size,
+			job.collections,
+			job.defines,
+			job.profile_os,
+			job.profile_arch,
+			&parse_arena,
+		)
+		delete(data, alloc)
+
+		job.results[slot] = entry
+		job.ok_flags[slot] = true
+		intrinsics.atomic_add(&job.completed, 1)
+	}
 }
 
 @(private = "file")
@@ -941,8 +1270,10 @@ workspace_index_worker :: proc(raw: rawptr) {
 		progress_end(WORKSPACE_INDEX_PROGRESS_TOKEN, "Workspace index ready", snapshot.writer)
 	}
 
-	next_files := workspace_index_load_cache(snapshot.cache_path)
+	next_files, cached_ext, cache_loaded := workspace_index_load_cache(snapshot.cache_path)
 	defer workspace_index_files_map_destroy(&next_files)
+	defer cached_external_collections_map_destroy(&cached_ext)
+	cache_dirty := !cache_loaded
 
 	discovered := make([dynamic]Discovered_Odin_File, 0, 256, context.temp_allocator)
 	seen_paths := make(map[string]struct{}, 256, context.temp_allocator)
@@ -1002,6 +1333,9 @@ workspace_index_worker :: proc(raw: rawptr) {
 			append(&stale_keys, k)
 		}
 	}
+	if len(stale_keys) > 0 {
+		cache_dirty = true
+	}
 	for k in stale_keys {
 		if entry, ok := next_files[k]; ok {
 			workspace_index_file_destroy(entry)
@@ -1010,50 +1344,165 @@ workspace_index_worker :: proc(raw: rawptr) {
 		}
 	}
 
-	parse_arena: virtual.Arena
-	if virtual.arena_init_growing(&parse_arena) != nil {
-		return
-	}
-	defer virtual.arena_destroy(&parse_arena)
-
-	total := len(discovered)
+	to_parse := make([dynamic]int, 0, len(discovered), context.temp_allocator)
 	for d, i in discovered {
-		if intrinsics.atomic_load(&workspace_index.stop_requested) {
-			return
-		}
-		if emit_progress && total > 0 && (i == 0 || (i % 200) == 0) {
-			pct := (i * 100) / total
-			progress_report(WORKSPACE_INDEX_PROGRESS_TOKEN, fmt.tprintf("Indexed %d/%d files", i, total), pct, snapshot.writer)
-		}
-
 		if cached, exists := next_files[d.norm_path]; exists &&
 		   cached.mtime_ns == d.mtime_ns && cached.size == d.size {
 			continue
 		}
+		append(&to_parse, i)
+	}
 
-		data, err := os.read_entire_file(d.fullpath, alloc)
-		if err != nil {
-			continue
+	total_to_parse := len(to_parse)
+	if total_to_parse > 0 {
+		cache_dirty = true
+		results := make([]Workspace_Index_File, total_to_parse, alloc)
+		ok_flags := make([]bool, total_to_parse, alloc)
+		defer {
+			for i in 0 ..< total_to_parse {
+				if ok_flags[i] {
+					workspace_index_file_destroy(results[i])
+				}
+			}
+			delete(results, alloc)
+			delete(ok_flags, alloc)
 		}
-		virtual.arena_free_all(&parse_arena)
-		entry := build_index_entry_from_source(
-			d.norm_path,
-			string(data),
-			d.mtime_ns,
-			d.size,
-			snapshot.collections,
-			snapshot.defines,
-			snapshot.profile_os,
-			snapshot.profile_arch,
-			&parse_arena,
-		)
-		delete(data, alloc)
 
-		if old, exists := next_files[d.norm_path]; exists {
-			workspace_index_file_destroy(old)
-			next_files[d.norm_path] = entry
+		num_workers := min(8, max(1, os.get_processor_core_count()))
+		if total_to_parse < 16 || num_workers == 1 {
+			parse_arena: virtual.Arena
+			if virtual.arena_init_growing(&parse_arena) != nil {
+				return
+			}
+			defer virtual.arena_destroy(&parse_arena)
+
+			for disc_idx, slot in to_parse {
+				if intrinsics.atomic_load(&workspace_index.stop_requested) {
+					return
+				}
+				if emit_progress && (slot == 0 || (slot % 200) == 0) {
+					pct := (slot * 100) / total_to_parse
+					progress_report(WORKSPACE_INDEX_PROGRESS_TOKEN, fmt.tprintf("Indexed %d/%d files", slot, total_to_parse), pct, snapshot.writer)
+				}
+				d := discovered[disc_idx]
+				data, err := os.read_entire_file(d.fullpath, alloc)
+				if err != nil {
+					continue
+				}
+				virtual.arena_free_all(&parse_arena)
+				results[slot] = build_index_entry_from_source(
+					d.norm_path,
+					string(data),
+					d.mtime_ns,
+					d.size,
+					snapshot.collections,
+					snapshot.defines,
+					snapshot.profile_os,
+					snapshot.profile_arch,
+					&parse_arena,
+				)
+				delete(data, alloc)
+				ok_flags[slot] = true
+			}
 		} else {
-			next_files[strings.clone(d.norm_path, alloc)] = entry
+			worker_count := min(num_workers, total_to_parse)
+			job_ctx := Parse_Job_Context{
+				discovered   = discovered[:],
+				to_parse     = to_parse[:],
+				results      = results,
+				ok_flags     = ok_flags,
+				collections  = snapshot.collections,
+				defines      = snapshot.defines,
+				profile_os   = snapshot.profile_os,
+				profile_arch = snapshot.profile_arch,
+			}
+
+			workers := make([dynamic]^thread.Thread, 0, worker_count, context.temp_allocator)
+			for _ in 0 ..< worker_count {
+				t := thread.create(workspace_index_parse_worker)
+				if t == nil {
+					continue
+				}
+				t.data = cast(rawptr)&job_ctx
+				intrinsics.atomic_add(&job_ctx.active_workers, 1)
+				append(&workers, t)
+				thread.start(t)
+			}
+
+			if len(workers) == 0 {
+				// Fall back inline if thread creation failed.
+				parse_arena: virtual.Arena
+				if virtual.arena_init_growing(&parse_arena) != nil {
+					return
+				}
+				defer virtual.arena_destroy(&parse_arena)
+
+				for disc_idx, slot in to_parse {
+					if intrinsics.atomic_load(&workspace_index.stop_requested) {
+						return
+					}
+					d := discovered[disc_idx]
+					data, err := os.read_entire_file(d.fullpath, alloc)
+					if err != nil {
+						continue
+					}
+					virtual.arena_free_all(&parse_arena)
+					results[slot] = build_index_entry_from_source(
+						d.norm_path,
+						string(data),
+						d.mtime_ns,
+						d.size,
+						snapshot.collections,
+						snapshot.defines,
+						snapshot.profile_os,
+						snapshot.profile_arch,
+						&parse_arena,
+					)
+					delete(data, alloc)
+					ok_flags[slot] = true
+				}
+			} else {
+				if emit_progress {
+					last_reported := -1
+					for {
+						done := intrinsics.atomic_load(&job_ctx.completed)
+						active := intrinsics.atomic_load(&job_ctx.active_workers)
+						if done != last_reported && (last_reported < 0 || done - last_reported >= 200 || done >= total_to_parse) {
+							pct := (done * 100) / total_to_parse
+							progress_report(WORKSPACE_INDEX_PROGRESS_TOKEN, fmt.tprintf("Indexed %d/%d files", done, total_to_parse), pct, snapshot.writer)
+							last_reported = done
+						}
+						if active <= 0 || done >= total_to_parse || intrinsics.atomic_load(&workspace_index.stop_requested) {
+							break
+						}
+						time.sleep(20 * time.Millisecond)
+					}
+				}
+
+				for w in workers {
+					thread.join(w)
+					thread.destroy(w)
+				}
+			}
+		}
+
+		if intrinsics.atomic_load(&workspace_index.stop_requested) {
+			return
+		}
+
+		for disc_idx, slot in to_parse {
+			if !ok_flags[slot] {
+				continue
+			}
+			d := discovered[disc_idx]
+			entry := results[slot]
+			ok_flags[slot] = false
+			if old, exists := next_files[d.norm_path]; exists {
+				workspace_index_file_destroy(old)
+				next_files[d.norm_path] = entry
+			} else {
+				next_files[strings.clone(d.norm_path, alloc)] = entry
+			}
 		}
 	}
 
@@ -1061,8 +1510,37 @@ workspace_index_worker :: proc(raw: rawptr) {
 		return
 	}
 
-	// Save persistent cache before publishing ready flag.
-	_ = workspace_index_save_cache(snapshot.cache_path, next_files)
+	// Derive workspace-contained collection aliases from next_files and reuse/refresh cached external collections.
+	aliases, next_ext, ext_dirty, aliases_ok := workspace_index_compute_package_aliases(
+		snapshot.roots[:],
+		snapshot.collections,
+		snapshot.exclude_path[:],
+		next_files,
+		cached_ext,
+		snapshot.defines,
+		snapshot.profile_os,
+		snapshot.profile_arch,
+	)
+	defer cached_external_collections_map_destroy(&next_ext)
+	if !aliases_ok || intrinsics.atomic_load(&workspace_index.stop_requested) {
+		if aliases_ok {
+			for k, arr in aliases {
+				for s in arr do delete(s, alloc)
+				delete(arr)
+				delete(k, alloc)
+			}
+			delete(aliases)
+		}
+		return
+	}
+	if ext_dirty {
+		cache_dirty = true
+	}
+
+	// Save persistent cache only when something changed.
+	if cache_dirty {
+		_ = workspace_index_save_cache(snapshot.cache_path, next_files, next_ext)
+	}
 
 	// Merge into global workspace_index, preserving live AST updates made while scanning.
 	sync.rw_mutex_lock(&workspace_index.mutex)
@@ -1079,18 +1557,16 @@ workspace_index_worker :: proc(raw: rawptr) {
 	next_files = {}
 	sync.rw_mutex_unlock(&workspace_index.mutex)
 
-	if aliases, ok := workspace_index_compute_package_aliases(
-		snapshot.collections,
-		snapshot.skip_hidden,
-		snapshot.defines,
-		snapshot.profile_os,
-		snapshot.profile_arch,
-	); ok && !intrinsics.atomic_load(&workspace_index.stop_requested) {
-		set_pending_package_aliases(aliases)
-	}
-
 	if !intrinsics.atomic_load(&workspace_index.stop_requested) {
+		set_pending_package_aliases(aliases)
 		intrinsics.atomic_store(&workspace_index.ready, true)
+	} else {
+		for k, arr in aliases {
+			for s in arr do delete(s, alloc)
+			delete(arr)
+			delete(k, alloc)
+		}
+		delete(aliases)
 	}
 }
 
