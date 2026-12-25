@@ -27,7 +27,7 @@ comment_before_or_in_line :: proc(p: ^Printer, line: int) -> bool {
 
 	comment := p.comments[p.latest_comment_index]
 
-	return comment.pos.line < line
+	return int(comment.pos.line) < line
 }
 
 @(private)
@@ -73,7 +73,7 @@ move_line :: proc(p: ^Printer, pos: tokenizer.Pos) -> ^Document {
 
 @(private)
 move_line_limit :: proc(p: ^Printer, pos: tokenizer.Pos, limit: int) -> (^Document, bool) {
-	lines := pos.line - p.source_position.line
+	lines := int(pos.line - p.source_position.line)
 
 	if lines < 0 {
 		return empty(), false
@@ -93,25 +93,30 @@ visit_comment :: proc(p: ^Printer, comment: tokenizer.Token) -> (int, ^Document)
 		return 0, document
 	}
 
-	newlines_before_comment := comment.pos.line - p.source_position.line
+	newlines_before_comment := int(comment.pos.line - p.source_position.line)
 	newlines_before_comment_limited := min(newlines_before_comment, p.config.newline_limit + 1)
 
 	document = cons(document, newline(newlines_before_comment_limited))
 
 	if comment.text[:2] != "/*" {
-		if info, is_disabled := p.disabled_lines[comment.pos.line]; is_disabled {
+		if info, is_disabled := p.disabled_lines[int(comment.pos.line)]; is_disabled {
 			p.source_position = comment.pos
-			if info.start_line == comment.pos.line && info.empty {
+			if info.start_line == int(comment.pos.line) && info.empty {
 				return info.end_line - info.start_line, cons(escape_nest(document), text(info.text))
 			}
 			return 1, empty()
 		} else if comment.pos.line == p.source_position.line && p.source_position.column != 1 {
 			p.source_position = comment.pos
-			if comment_option, exist := p.comments_option[comment.pos.line]; exist && comment_option == .Indent {
-				delete_key(&p.comments_option, comment.pos.line)
+			if comment_option, exist := p.comments_option[int(comment.pos.line)]; exist && comment_option == .Indent {
+				delete_key(&p.comments_option, int(comment.pos.line))
+				indentation := text(p.indentation)
+				if indent_group, has_group := p.comments_indent_group[int(comment.pos.line)]; has_group {
+					delete_key(&p.comments_indent_group, int(comment.pos.line))
+					indentation = if_break_or_document(empty(), indentation, indent_group.group_id)
+				}
 				return newlines_before_comment, cons_with_nopl(
 					document,
-					cons(text(p.indentation), line_suffix(comment.text, alignable = true)),
+					cons(indentation, line_suffix(comment.text, alignable = true)),
 				)
 			} else {
 				return newlines_before_comment, cons_with_nopl(document, line_suffix(comment.text, alignable = true))
@@ -123,17 +128,17 @@ visit_comment :: proc(p: ^Printer, comment: tokenizer.Token) -> (int, ^Document)
 	} else {
 		newlines := strings.count(comment.text, "\n")
 
-		if comment.pos.line in p.disabled_lines {
+		if int(comment.pos.line) in p.disabled_lines {
 			p.source_position = comment.pos
-			p.source_position.line += newlines
+			p.source_position.line += i32(newlines)
 			return 1, empty()
 		} else if comment.pos.line == p.source_position.line && p.source_position.column != 1 {
 			p.source_position = comment.pos
-			p.source_position.line += newlines
+			p.source_position.line += i32(newlines)
 			return newlines_before_comment + newlines, cons_with_opl(document, text(comment.text))
 		} else {
 			p.source_position = comment.pos
-			p.source_position.line += newlines
+			p.source_position.line += i32(newlines)
 			return newlines_before_comment + newlines, cons(document, text(comment.text))
 		}
 
@@ -163,17 +168,17 @@ visit_comments :: proc(p: ^Printer, pos: tokenizer.Pos) -> (^Document, int) {
 
 @(private)
 visit_disabled :: proc(p: ^Printer, node: ^ast.Node) -> ^Document {
-	if node.pos.line not_in p.disabled_lines {
+	if int(node.pos.line) not_in p.disabled_lines {
 		return empty()
 	}
 
-	disabled_info := p.disabled_lines[node.pos.line]
+	disabled_info := p.disabled_lines[int(node.pos.line)]
 
 	if disabled_info.text == "" {
 		return empty()
 	}
 
-	if p.disabled_until_line > node.pos.line {
+	if p.disabled_until_line > int(node.pos.line) {
 		return empty()
 	}
 
@@ -193,12 +198,12 @@ visit_disabled :: proc(p: ^Printer, node: ^ast.Node) -> ^Document {
 
 	p.disabled_until_line = disabled_info.end_line
 	p.source_position = node.end
-	p.source_position.line = disabled_info.end_line
+	p.source_position.line = i32(disabled_info.end_line)
 
 	// Attributes are part of the declaration but sit above the directive, so they fall outside
 	// `text` and outside ordinary visiting. Dropping them silently un-privatises a declaration.
 	prefix := empty()
-	if node_pos.offset < disabled_info.begin {
+	if int(node_pos.offset) < disabled_info.begin {
 		prefix = text(p.src[node_pos.offset:disabled_info.begin])
 	}
 
@@ -208,7 +213,7 @@ visit_disabled :: proc(p: ^Printer, node: ^ast.Node) -> ^Document {
 		// we need to handle the rest of the comment group
 		comment_group := p.comments[p.latest_comment_index]
 		for comment in comment_group.list {
-			if comment.pos.line <= disabled_info.end_line {
+			if int(comment.pos.line) <= disabled_info.end_line {
 				continue
 			}
 			newlined, tmp_document := visit_comment(p, comment)
@@ -226,7 +231,7 @@ visit_decl :: proc(p: ^Printer, decl: ^ast.Decl, called_in_stmt := false) -> ^Do
 		return empty()
 	}
 
-	if decl.pos.line in p.disabled_lines {
+	if int(decl.pos.line) in p.disabled_lines {
 		return visit_disabled(p, decl)
 	}
 
@@ -334,14 +339,14 @@ visit_decl :: proc(p: ^Printer, decl: ^ast.Decl, called_in_stmt := false) -> ^Do
 		if v.type != nil {
 			// Typed constant/variable: pad before the colon so it lines up
 			type_colon := text(" :" if p.config.spaces_around_colons else ":")
-			padding := p.constant_alignment[decl.pos.offset]
+			padding := p.constant_alignment[int(decl.pos.offset)]
 			lhs = cons(lhs, repeat_space(padding), type_colon)
 			lhs = cons_with_nopl(lhs, visit_expr(p, v.type))
 		} else {
 			if !v.is_mutable {
 				// Constant (::): pad before the colons so it lines up
 				double_colon := cons(text(":"), text(":"))
-				padding := p.constant_alignment[decl.pos.offset]
+				padding := p.constant_alignment[int(decl.pos.offset)]
 				lhs = cons_with_nopl(lhs, cons(repeat_space(padding), double_colon))
 			} else {
 				lhs = cons_with_nopl(lhs, text(":"))
@@ -487,6 +492,31 @@ is_values_nestable_assign :: proc(list: []^ast.Expr) -> bool {
 		}
 	}
 	return false
+}
+
+// A one-line block whose statement breaks prints as `{ return(` ... `) }`, or with a trailing comment as
+// `{ return(` ... `)` newline `/* c */ }`. Treat that padded, hugging layout like the one-line source it came
+// from, or the next format drops the padding.
+@(private)
+is_padded_hugging_block :: proc(p: ^Printer, block: ast.Block_Stmt) -> bool {
+	if block.uses_do || len(block.stmts) == 0 {
+		return false
+	}
+
+	first := block.stmts[0]
+	if first.pos.line != block.open.line || first.pos.offset <= block.open.offset + 1 {
+		return false
+	}
+
+	// The closing brace hugs when padding, not indentation, separates it from code or a comment on its line.
+	before_close := p.src[:block.close.offset]
+	trimmed := strings.trim_right(before_close, " \t")
+	return(
+		len(trimmed) < len(before_close) &&
+		len(trimmed) > 0 &&
+		trimmed[len(trimmed) - 1] != '\n' &&
+		trimmed[len(trimmed) - 1] != '\r' \
+	)
 }
 
 //Should the return stmt list behave like a call expression.
@@ -925,6 +955,14 @@ block_uses_do :: proc(stmt: ^ast.Stmt) -> bool {
 	return false
 }
 
+// Nested `do` headers of the same kind must not share a group id, or the inner
+// header overwrites the outer mode and drops the outer closing brace.
+@(private)
+do_header_group_id :: proc(kind: string, stmt: ^ast.Stmt) -> string {
+	buf: [32]byte
+	return strings.concatenate({kind, strconv.write_int(buf[:], i64(stmt.pos.offset), 10)})
+}
+
 @(private)
 visit_stmt :: proc(
 	p: ^Printer,
@@ -932,12 +970,14 @@ visit_stmt :: proc(
 	block_type: Block_Type = .Generic,
 	empty_block := false,
 	block_stmt := false,
+	do_group_id := "",
+	force_braces := false,
 ) -> ^Document {
 	if stmt == nil {
 		return empty()
 	}
 
-	if stmt.pos.line in p.disabled_lines {
+	if int(stmt.pos.line) in p.disabled_lines {
 		return visit_disabled(p, stmt)
 	}
 
@@ -964,19 +1004,44 @@ visit_stmt :: proc(
 	case ^ast.Using_Stmt:
 		document = cons(document, cons_with_nopl(text("using"), visit_exprs(p, v.list, {.Add_Comma})))
 	case ^ast.Block_Stmt:
-		uses_do := v.uses_do && !p.config.convert_do
-		is_single_line := v.open.line == v.end.line
+		uses_do := v.uses_do && !p.config.convert_do && !force_braces
+		is_single_line := v.open.line == v.end.line || is_padded_hugging_block(p, v^)
 
 		if v.label != nil {
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
 		}
 
+		// Odin requires a `do` body to share a line with its control header. Convert
+		// only when the header group breaks, keeping short headers in `do` form.
+		begin_brace := empty()
+		braces_group_id := ""
 		if !uses_do {
-			document = cons(document, visit_begin_brace(p, v.pos, block_type))
+			begin_brace = visit_begin_brace(p, v.pos, block_type)
+		} else if do_group_id != "" {
+			begin_brace = visit_begin_brace(p, v.pos, block_type)
+			// A trailing comment follows the closing brace, which ends this line only while
+			// the converted block stays on one line.
+			braces_group_id = strings.concatenate({do_group_id, "_braces"})
+			line := int(v.pos.line)
+			candidate := Comment_Indent_Group {
+				group_id     = braces_group_id,
+				start_offset = int(v.pos.offset),
+				end_offset   = int(v.end.offset),
+			}
+			if owner, exists := p.comments_indent_group[line];
+			   !exists ||
+			   candidate.end_offset > owner.end_offset ||
+			   (candidate.end_offset == owner.end_offset && candidate.start_offset < owner.start_offset) {
+				p.comments_indent_group[line] = candidate
+			}
+		}
+
+		if !uses_do {
+			document = cons(document, begin_brace)
 			if p.config.space_single_line_blocks && is_single_line {
 				document = cons(document, break_with_no_newline())
 			}
-		} else {
+		} else if do_group_id == "" {
 			document = cons(document, text("do"), break_with(" ", false))
 		}
 
@@ -992,8 +1057,35 @@ visit_stmt :: proc(
 
 		if block_type == .Switch_Stmt && !p.config.indent_cases {
 			document = cons(document, block, comment_end)
+		} else if uses_do && do_group_id != "" {
+			// The header group breaks when the flat `do` body does not fit after it. The
+			// converted block stays on one line only when it fits there. Otherwise its body
+			// moves onto its own lines in the enclosing mode, as in a block written with
+			// braces, so a second run formats it the same way.
+			body := cons(block, comment_end)
+			end_brace := visit_end_brace(p, v.end)
+			spacing := " " if p.config.space_single_line_blocks else ""
+			one_line := cons(text(spacing), nest(body), text(spacing), end_brace)
+			braced := cons(
+				begin_brace,
+				enforce_break(
+					group(
+						if_break_or_document(empty(), one_line, braces_group_id),
+						Document_Group_Options{id = braces_group_id},
+					),
+				),
+				if_break_or_document(
+					cons(nest(cons(newline(1), body)), newline(1), end_brace),
+					empty(),
+					braces_group_id,
+				),
+			)
+			document = cons(
+				document,
+				if_break_or_document(braced, cons(text("do"), break_with(" ", false), body), do_group_id),
+			)
 		} else if uses_do {
-			document = cons(document, cons(block, comment_end))
+			document = cons(document, block, comment_end)
 		} else {
 			document = cons(document, nest(cons(block, comment_end)))
 		}
@@ -1005,6 +1097,8 @@ visit_stmt :: proc(
 			document = cons(document, visit_end_brace(p, v.end))
 		}
 	case ^ast.If_Stmt:
+		if_do_group_id :=
+			do_header_group_id("if_do_header", v) if !p.config.convert_do && block_uses_do(v.body) else ""
 		if v.label != nil {
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
 		}
@@ -1036,41 +1130,45 @@ visit_stmt :: proc(
 		   v.init != nil && is_assign_statement_ending_with_call(v.init) ||
 		   v.cond != nil && v.init == nil && is_value_expression_call(v.cond) {
 			break_end_document := hang(3, end_document) if v.init != nil else end_document
-			document = cons(
-				document,
-				group(cons(begin_document, if_break_or(end_document, break_end_document, "init"))),
-			)
+			header := cons(begin_document, if_break_or(end_document, break_end_document, "init"))
+			if if_do_group_id != "" {
+				document = cons(document, group(header, Document_Group_Options{id = if_do_group_id}))
+			} else {
+				document = cons(document, group(header))
+			}
 		} else {
-			document = cons(document, group(hang(3, cons(begin_document, end_document))))
+			header := hang(3, cons(begin_document, end_document))
+			if if_do_group_id != "" {
+				document = cons(document, group(header, Document_Group_Options{id = if_do_group_id}))
+			} else {
+				document = cons(document, group(header))
+			}
 		}
 
 		set_source_position(p, v.body.pos)
 
-		document = cons_with_nopl(document, visit_stmt(p, v.body, .If_Stmt))
+		document = cons_with_nopl(document, visit_stmt(p, v.body, .If_Stmt, do_group_id = if_do_group_id))
 
 		set_source_position(p, v.body.end)
 
 		if v.else_stmt != nil {
-			else_on_newline :=
-				p.config.brace_style == .Allman ||
-				p.config.brace_style == .Stroustrup ||
-				(!p.config.convert_do && block_uses_do(v.body))
+			else_on_newline := p.config.brace_style == .Allman || p.config.brace_style == .Stroustrup
 			if else_on_newline {
 				document = cons(document, newline(1))
+			} else if if_do_group_id != "" {
+				// A `do` body needs `else` on the next line. A converted block takes it after the brace.
+				document = cons(document, if_break_or_document(text(" "), newline(1), if_do_group_id))
 			}
 
 			set_source_position(p, v.else_stmt.pos)
 
-			if else_on_newline {
+			if else_on_newline || if_do_group_id != "" {
 				document = cons(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
 			} else {
 				document = cons_with_opl(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
 			}
 
 
-		}
-		if !p.config.convert_do {
-			document = enforce_fit_if_do(v.body, document)
 		}
 	case ^ast.Switch_Stmt:
 		if v.partial {
@@ -1157,6 +1255,8 @@ visit_stmt :: proc(
 	case ^ast.Expr_Stmt:
 		document = cons(document, visit_expr(p, v.expr))
 	case ^ast.For_Stmt:
+		for_do_group_id :=
+			do_header_group_id("for_do_header", v) if !p.config.convert_do && block_uses_do(v.body) else ""
 		if v.label != nil {
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
 		}
@@ -1191,15 +1291,15 @@ visit_stmt :: proc(
 			for_document = cons(for_document, text(";"))
 		}
 
-		document = cons(document, group(hang(4, for_document)))
+		if for_do_group_id != "" {
+			document = cons(document, group(hang(4, for_document), Document_Group_Options{id = for_do_group_id}))
+		} else {
+			document = cons(document, group(hang(4, for_document)))
+		}
 
 		set_source_position(p, v.body.pos)
-		document = cons_with_nopl(document, visit_stmt(p, v.body))
+		document = cons_with_nopl(document, visit_stmt(p, v.body, do_group_id = for_do_group_id))
 		set_source_position(p, v.body.end)
-
-		if !p.config.convert_do {
-			document = enforce_fit_if_do(v.body, document)
-		}
 	case ^ast.Range_Stmt:
 		if v.label != nil {
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
@@ -1236,12 +1336,14 @@ visit_stmt :: proc(
 		// Newlines in a range-loop header trigger semicolon insertion and turn the
 		// header into invalid Odin, so it must remain on one physical line.
 		document = cons(document, enforce_fit(range_document))
+		body_force_braces :=
+			!p.config.convert_do && block_uses_do(v.body) && contains_hard_newline(range_document)
 
 		set_source_position(p, v.body.pos)
-		document = cons_with_nopl(document, visit_stmt(p, v.body))
+		document = cons_with_nopl(document, visit_stmt(p, v.body, force_braces = body_force_braces))
 		set_source_position(p, v.body.end)
 
-		if !p.config.convert_do {
+		if !p.config.convert_do && !body_force_braces {
 			document = enforce_fit_if_do(v.body, document)
 		}
 	case ^ast.Return_Stmt:
@@ -1278,36 +1380,49 @@ visit_stmt :: proc(
 	case ^ast.Defer_Stmt:
 		document = cons(document, text("defer"))
 		document = cons_with_nopl(document, visit_stmt(p, v.stmt))
+	case ^ast.With_Stmt:
+		if v.label != nil {
+			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
+		}
+
+		document = cons(document, text("with"))
+		document = cons_with_opl(document, visit_stmt(p, v.opener))
+
+		// An inline `with` has no body: its cleanup runs at the end of the enclosing scope.
+		if v.body != nil {
+			set_source_position(p, v.body.pos)
+			document = cons_with_nopl(document, visit_stmt(p, v.body))
+			set_source_position(p, v.body.end)
+		}
 	case ^ast.When_Stmt:
-		document = cons(document, cons_with_nopl(text("when"), visit_expr(p, v.cond)))
+		when_do_group_id :=
+			do_header_group_id("when_header", v) if !p.config.convert_do && block_uses_do(v.body) else ""
+
+		when_header := cons_with_nopl(text("when"), visit_expr(p, v.cond))
+		document = cons(document, group(when_header, Document_Group_Options{id = when_do_group_id}))
 
 		set_source_position(p, v.body.pos)
-		document = cons_with_nopl(document, visit_stmt(p, v.body))
+		document = cons_with_nopl(document, visit_stmt(p, v.body, do_group_id = when_do_group_id))
 		set_source_position(p, v.body.end)
 
 		if v.else_stmt != nil {
-			// A `do` body has no closing brace, so an `else` on the same line is not valid Odin.
-			// If_Stmt already does this.
-			else_on_newline :=
-				p.config.brace_style == .Allman ||
-				p.config.brace_style == .Stroustrup ||
-				(!p.config.convert_do && block_uses_do(v.body))
+			else_on_newline := p.config.brace_style == .Allman || p.config.brace_style == .Stroustrup
 			if else_on_newline {
 				document = cons(document, newline(1))
+			} else if when_do_group_id != "" {
+				// A `do` body needs `else` on the next line. A converted block takes it after the brace.
+				document = cons(document, if_break_or_document(text(" "), newline(1), when_do_group_id))
 			}
 
 			set_source_position(p, v.else_stmt.pos)
 
-			if else_on_newline {
+			if else_on_newline || when_do_group_id != "" {
 				document = cons(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
 			} else {
 				document = cons_with_nopl(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
 			}
 		}
 
-		if !p.config.convert_do {
-			document = enforce_fit_if_do(v.body, document)
-		}
 	case ^ast.Branch_Stmt:
 		document = cons(document, text(v.tok.text))
 
@@ -1745,7 +1860,12 @@ visit_expr :: proc(
 			document = cons(document, text("#force_no_inline"))
 		}
 
-		document = cons_with_nopl(document, visit_proc_type(p, v.type^, v.body != nil, len(v.where_clauses) > 0))
+		// Declarations keep the old layout that breaks an empty parameter list before long results. Elsewhere,
+		// such as composite literal fields, the body breaks instead, so `proc(` newline `)` never helps there.
+		document = cons_with_nopl(
+			document,
+			visit_proc_type(p, v.type^, v.body != nil, len(v.where_clauses) > 0, called_from != .Generic),
+		)
 
 		document = cons_with_nopl(document, visit_where_clauses(p, v.where_clauses))
 
@@ -1758,6 +1878,13 @@ visit_expr :: proc(
 			document = cons_with_nopl(document, group(visit_stmt(p, v.body, .Proc)))
 		} else {
 			document = cons_with_nopl(document, text("---"))
+		}
+
+		// A flat parent, such as an aligned composite literal field, only measures the first group after a
+		// newline, which is the signature. With parameters, breaking them first stays the layout. Without any,
+		// the signature has nothing useful to break, so group the literal and let the body break instead.
+		if len(v.type.params.list) == 0 {
+			document = group(document)
 		}
 	case ^ast.Proc_Type:
 		document = group(visit_proc_type(p, v^, false, false))
@@ -1774,6 +1901,11 @@ visit_expr :: proc(
 			document = cons(document, text("#force_inline"), break_with_no_newline())
 		case .No_Inline:
 			document = cons(document, text("#force_no_inline"), break_with_no_newline())
+		}
+		switch v.tailing {
+		case .None:
+		case .Must_Tail:
+			document = cons(document, text("#must_tail"), break_with_no_newline())
 		}
 
 		document = cons(document, visit_expr(p, v.expr), text("("))
@@ -2034,7 +2166,7 @@ visit_matrix_comp_lit :: proc(p: ^Printer, matrix_type: ^ast.Matrix_Type, comp_l
 @(private)
 visit_begin_brace :: proc(p: ^Printer, begin: tokenizer.Pos, type: Block_Type) -> ^Document {
 	set_source_position(p, begin)
-	set_comment_option(p, begin.line, .Indent)
+	set_comment_option(p, int(begin.line), .Indent)
 
 	newline_braced := p.config.brace_style == .Allman
 	newline_braced |= p.config.brace_style == .K_And_R && type == .Proc
@@ -2070,7 +2202,7 @@ visit_block_stmts :: proc(p: ^Printer, stmts: []^ast.Stmt) -> ^Document {
 
 	for stmt, i in stmts {
 		last_index := max(0, i - 1)
-		if stmts[last_index].end.line == stmt.pos.line && i != 0 && stmt.pos.line not_in p.disabled_lines {
+		if stmts[last_index].end.line == stmt.pos.line && i != 0 && int(stmt.pos.line) not_in p.disabled_lines {
 			document = group(cons(document, break_with("; ")))
 		}
 
@@ -2127,13 +2259,13 @@ visit_struct_field_list :: proc(p: ^Printer, list: ^ast.Field_List, options := L
 		// A field is neither a Decl nor a Stmt, so it reaches neither place that consults
 		// disabled_lines and the region has to be emitted here. Its text already carries the
 		// source's indentation, hence escape_nest and the trim of the first line.
-		if info, disabled := p.disabled_lines[field.pos.line]; disabled && info.text != "" {
-			if p.disabled_until_line > field.pos.line {
+		if info, disabled := p.disabled_lines[int(field.pos.line)]; disabled && info.text != "" {
+			if p.disabled_until_line > int(field.pos.line) {
 				continue // already emitted by an earlier iteration
 			}
 			p.disabled_until_line = info.end_line
 			p.source_position = field.end
-			p.source_position.line = info.end_line
+			p.source_position.line = i32(info.end_line)
 			document = cons(document, escape_nest(text(strings.trim_left(info.text, " \t"))))
 			if i != len(list.list) - 1 {
 				document = cons(document, newline(1))
@@ -2219,32 +2351,37 @@ visit_struct_field_list :: proc(p: ^Printer, list: ^ast.Field_List, options := L
 }
 
 @(private)
+visit_lambda_capture_list :: proc(p: ^Printer, captures: []^ast.Expr) -> ^Document {
+	document := text("[")
+	if len(captures) == 0 {
+		return cons(document, text("]"))
+	}
+
+	document = cons(
+		document,
+		nest(cons(break_with(""), visit_exprs(p, captures, {.Add_Comma, .Group}))),
+		if_break(","),
+		break_with(""),
+		text("]"),
+	)
+	return group(document)
+}
+
+@(private)
 visit_proc_tags :: proc(p: ^Printer, proc_tags: ast.Proc_Tags) -> ^Document {
 	document := empty()
-
-	if .Bounds_Check in proc_tags {
-		document = cons_with_opl(document, text("#bounds_check"))
+	append_tag :: proc(doc: ^Document, tag: string) -> ^Document {
+		return cons(doc, if_break(" \\"), break_with_space(), text(tag))
 	}
-
-	if .No_Bounds_Check in proc_tags {
-		document = cons_with_opl(document, text("#no_bounds_check"))
-	}
-
-	if .Optional_Ok in proc_tags {
-		document = cons_with_opl(document, text("#optional_ok"))
-	}
-
-	if .Optional_Allocator_Error in proc_tags {
-		document = cons_with_opl(document, text("#optional_allocator_error"))
-	}
-	if .Type_Assert in proc_tags {
-		document = cons_with_opl(document, text("#type_assert"))
-	}
-	if .No_Type_Assert in proc_tags {
-		document = cons_with_opl(document, text("#no_type_assert"))
-	}
-
-	return group(cons_with_nopl(if_break("\\"), document))
+	if .Bounds_Check in proc_tags do document = append_tag(document, "#bounds_check")
+	if .No_Bounds_Check in proc_tags do document = append_tag(document, "#no_bounds_check")
+	if .Type_Assert in proc_tags do document = append_tag(document, "#type_assert")
+	if .No_Type_Assert in proc_tags do document = append_tag(document, "#no_type_assert")
+	if .Downcast_Assert in proc_tags do document = append_tag(document, "#downcast_assert")
+	if .No_Downcast_Assert in proc_tags do document = append_tag(document, "#no_downcast_assert")
+	if .Optional_Ok in proc_tags do document = append_tag(document, "#optional_ok")
+	if .Optional_Allocator_Error in proc_tags do document = append_tag(document, "#optional_allocator_error")
+	return document
 }
 
 @(private)
@@ -2253,10 +2390,14 @@ visit_proc_type :: proc(
 	proc_type: ast.Proc_Type,
 	contains_body: bool,
 	contains_where_clauses: bool,
+	break_empty_params := true,
 ) -> ^Document {
-	document := text("proc")
+	document := text("lambda") if proc_type.is_lambda else text("proc")
 
 	explicit_calling := false
+	if proc_type.is_lambda && (len(proc_type.captures) > 0 || contains_body) {
+		document = cons(document, visit_lambda_capture_list(p, proc_type.captures))
+	}
 
 	if v, ok := proc_type.calling_convention.(string); ok {
 		explicit_calling = true
@@ -2286,7 +2427,11 @@ visit_proc_type :: proc(
 			),
 		),
 	)
-	document = cons(document, break_with(""), text(")"))
+	document = cons(
+		document,
+		len(proc_type.params.list) > 0 || break_empty_params ? break_with("") : empty(),
+		text(")"),
+	)
 
 	if proc_type.results != nil && len(proc_type.results.list) > 0 {
 		document = cons_with_nopl(document, text("-"))
@@ -2326,7 +2471,8 @@ visit_proc_type :: proc(
 		if use_parens {
 			document = cons_with_nopl(document, results_parens)
 		} else {
-			results_no_parens := nest(group(visit_signature_list(p, proc_type.results, contains_body, true)))
+			// A bare result type cannot take a trailing comma, so it must never get the broken-list comma.
+			results_no_parens := nest(group(visit_signature_list(p, proc_type.results, false, true)))
 			if can_multiline_single {
 				document = cons_with_nopl(document, if_break_or_document(results_parens, results_no_parens))
 			} else {
@@ -2469,6 +2615,13 @@ visit_signature_list :: proc(
 	options := List_Options{},
 ) -> ^Document {
 	document := empty()
+	if .Enforce_Newline in options && len(list.list) > 0 {
+		p.source_position = list.list[0].pos
+		comment, _ := visit_comments(p, list.list[0].pos)
+		if _, is_nil := comment.(Document_Nil); !is_nil {
+			document = cons(document, comment, newline(1))
+		}
+	}
 
 	for field, i in list.list {
 		p.source_position = field.pos

@@ -164,6 +164,10 @@ Options:
 
 Odinfmt reads configuration through `odinfmt.json`.
 
+When formatting a directory, odinfmt skips common generated and dependency directories. These include `.git`, `.jj`, `.hg`, `.svn`, `.emcache`, `.venv`, `__pycache__`, `node_modules`, `build`, `dist`, `out`, and `vendor`.
+
+Use `-exclude-dirs:<dir1,dir2,...>` to skip more directory names during recursive formatting.
+
 Example:
 
 ```json

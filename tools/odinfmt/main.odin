@@ -8,6 +8,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:time"
+import "src:common"
 import "src:odin/format"
 import "src:odin/printer"
 
@@ -16,6 +17,42 @@ Args :: struct {
 	stdin:  bool `usage:"formats code from standard input"`,
 	path:   string `args:"pos=0" usage:"set the file or directory to format"`,
 	config: string `usage:"path to a config file"`,
+	exclude_dirs: string `usage:"comma-separated directory names to skip when formatting directories recursively"`,
+}
+
+default_skip_dirs := []string{
+	".git",
+	".jj",
+	".hg",
+	".svn",
+	".emcache",
+	".venv",
+	"__pycache__",
+	"node_modules",
+	"build",
+	"dist",
+	"out",
+	"vendor",
+}
+
+make_skip_dir_set :: proc(extra_dirs: string) -> map[string]struct{} {
+	skip_dirs := make(map[string]struct{}, context.temp_allocator)
+	for dir in default_skip_dirs {
+		skip_dirs[dir] = {}
+	}
+
+	for entry in strings.split(extra_dirs, ",", context.temp_allocator) {
+		dir := strings.trim_space(entry)
+		if dir != "" {
+			skip_dirs[strings.clone(dir, context.temp_allocator)] = {}
+		}
+	}
+	return skip_dirs
+}
+
+should_skip_directory :: proc(fullpath: string, skip_dirs: map[string]struct{}) -> bool {
+	normalized, _ := filepath.replace_separators(fullpath, '/', context.temp_allocator)
+	return filepath.base(normalized) in skip_dirs
 }
 
 format_file :: proc(
@@ -25,11 +62,16 @@ format_file :: proc(
 ) -> (
 	string,
 	bool,
+	bool,
 ) {
 	if data, err := os.read_entire_file(filepath, allocator); err == nil {
-		return format.format(filepath, string(data), config, {.Optional_Semicolons}, allocator)
+		if common.has_ignore_file_tag(string(data)) {
+			return "", true, true
+		}
+		formatted, ok := format.format(filepath, string(data), config, {.Optional_Semicolons}, allocator)
+		return formatted, ok, false
 	} else {
-		return "", false
+		return "", false, false
 	}
 }
 
@@ -95,24 +137,27 @@ main :: proc() {
 
 		write_failure = !ok
 	} else if os.is_file(args.path) {
-		if args.write {
-			if data, ok := format_file(args.path, config, arena_allocator); ok {
+		data, ok, ignored := format_file(args.path, config, arena_allocator)
+		if !ignored {
+			if ok && args.write {
 				write_formatted_file(args.path, data)
-			} else {
+			} else if args.write {
 				fmt.eprintf("Failed to write %v", args.path)
 				write_failure = true
-			}
-		} else {
-			if data, ok := format_file(args.path, config, arena_allocator); ok {
+			} else if ok {
 				fmt.print(data)
 			}
 		}
 	} else if os.is_dir(args.path) {
+		skip_dirs := make_skip_dir_set(args.exclude_dirs)
 		files: [dynamic]string
 		w := os.walker_create(args.path)
 		defer os.walker_destroy(&w)
 		for info in os.walker_walk(&w) {
 			if info.type == .Directory {
+				if should_skip_directory(info.fullpath, skip_dirs) {
+					os.walker_skip_dir(&w)
+				}
 				continue
 			}
 
@@ -123,10 +168,17 @@ main :: proc() {
 			append(&files, strings.clone(info.fullpath))
 		}
 
+		formatted_count := 0
 		for file in files {
+			data, ok, ignored := format_file(file, config, arena_allocator)
+			if ignored {
+				free_all(arena_allocator)
+				continue
+			}
+			formatted_count += 1
 			fmt.println(file)
 
-			if data, ok := format_file(file, config, arena_allocator); ok {
+			if ok {
 				if args.write {
 					write_formatted_file(file, data)
 				} else {
@@ -144,7 +196,7 @@ main :: proc() {
 
 		fmt.printf(
 			"Formatted %v files in %vms \n",
-			len(files),
+			formatted_count,
 			time.duration_milliseconds(time.tick_lap_time(&tick_time)),
 		)
 		fmt.printf("Peak memory used: %v \n", watermark / mem.Megabyte)

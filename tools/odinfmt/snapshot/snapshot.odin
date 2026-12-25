@@ -56,12 +56,41 @@ snapshot_directory :: proc(directory: string) -> bool {
 	for match in matches {
 		if !strings.contains(match, ".snapshots") {
 			if os.is_dir(match) {
-				snapshot_directory(match)
+				snapshot_directory(match) or_return
 			}
 		}
 	}
 
 	return true
+}
+
+sources_equal_normalized_lf :: proc(a: string, b: string) -> bool {
+	a_scanner := scanner.Scanner{}
+	scanner.init(&a_scanner, a)
+	b_scanner := scanner.Scanner{}
+	scanner.init(&b_scanner, b)
+	for {
+		a_ch := scanner.next(&a_scanner)
+		b_ch := scanner.next(&b_scanner)
+		if a_ch == scanner.EOF && b_ch == scanner.EOF {
+			return true
+		}
+
+		if a_ch == '\r' {
+			if scanner.peek(&a_scanner) == '\n' {
+				a_ch = scanner.next(&a_scanner)
+			}
+		}
+		if b_ch == '\r' {
+			if scanner.peek(&b_scanner) == '\n' {
+				b_ch = scanner.next(&b_scanner)
+			}
+		}
+
+		if a_ch != b_ch {
+			return false
+		}
+	}
 }
 
 snapshot_file :: proc(path: string) -> bool {
@@ -82,33 +111,10 @@ snapshot_file :: proc(path: string) -> bool {
 
 	if os.exists(snapshot_path) {
 		if snapshot_data, err := os.read_entire_file(snapshot_path, context.temp_allocator); err == nil {
-			snapshot_scanner := scanner.Scanner{}
-			scanner.init(&snapshot_scanner, string(snapshot_data))
-			formatted_scanner := scanner.Scanner{}
-			scanner.init(&formatted_scanner, string(formatted))
-			for {
-				s_ch := scanner.next(&snapshot_scanner)
-				f_ch := scanner.next(&formatted_scanner)
-				if s_ch == scanner.EOF && f_ch == scanner.EOF {
-					break
-				}
-
-				if s_ch == '\r' {
-					if scanner.peek(&snapshot_scanner) == '\n' {
-						s_ch = scanner.next(&snapshot_scanner)
-					}
-				}
-				if f_ch == '\r' {
-					if scanner.peek(&formatted_scanner) == '\n' {
-						f_ch = scanner.next(&formatted_scanner)
-					}
-				}
-
-				if s_ch != f_ch {
-					fmt.eprintf("\nFormatted file was different from snapshot file: %v\n", snapshot_path)
-					_ = os.write_entire_file(fmt.tprintf("%v_failed", snapshot_path), transmute([]u8)formatted)
-					return false
-				}
+			if !sources_equal_normalized_lf(string(snapshot_data), formatted) {
+				fmt.eprintf("\nFormatted file was different from snapshot file: %v\n", snapshot_path)
+				_ = os.write_entire_file(fmt.tprintf("%v_failed", snapshot_path), transmute([]u8)formatted)
+				return false
 			}
 			os.remove(fmt.tprintf("%v_failed", snapshot_path))
 		} else {
@@ -121,6 +127,17 @@ snapshot_file :: proc(path: string) -> bool {
 			fmt.eprintf("Failed to write snapshot file %v: %v", snapshot_path, err)
 			return false
 		}
+	}
+
+	config := read_config_file_or_default(path, context.temp_allocator)
+	second_formatted, second_ok := format.format(path, formatted, config, {.Optional_Semicolons}, context.temp_allocator)
+	if !second_ok {
+		fmt.eprintf("\nSecond-pass format failed on file %v\n", path)
+		return false
+	}
+	if !sources_equal_normalized_lf(formatted, second_formatted) {
+		fmt.eprintf("\nSecond-pass format was not idempotent on file: %v\n", path)
+		return false
 	}
 
 	fmt.print(" - SUCCESS \n")
