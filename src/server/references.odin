@@ -184,6 +184,24 @@ collect_workspace_reference_candidates :: proc(pkg_name: string, paths: ^map[str
 	builtin_pkg := is_builtin_pkg(pkg_name)
 	normalized_pkg := builtin_pkg ? "" : reference_normalize_path(pkg_name)
 
+	if workspace_index_is_ready() && !builtin_pkg {
+		workspace_index_collect_reference_candidates(normalized_pkg, paths)
+		for _, &document in document_storage.documents {
+			if !document.client_owned || !strings.has_suffix(document.fullpath, ".odin") do continue
+			if !reference_workspace_path_is_in_scope(document.fullpath) do continue
+			doc_norm := reference_normalize_path(document.fullpath)
+			file_dir := reference_normalize_path(filepath.dir(doc_norm))
+			source := string(document.text[:document.used_text])
+			if strings.equal_fold(file_dir, normalized_pkg) ||
+			   reference_source_imports_package(file_dir, doc_norm, source, normalized_pkg) {
+				add_reference_candidate_path(paths, doc_norm)
+			} else {
+				delete_key(paths, doc_norm)
+			}
+		}
+		return
+	}
+
 	open_sources := make(map[string]ReferenceOpenSource, 16, context.temp_allocator)
 	for _, &document in document_storage.documents {
 		if !document.client_owned || !strings.has_suffix(document.fullpath, ".odin") do continue
@@ -741,6 +759,7 @@ resolve_references :: proc(
 	defer context.allocator = previous_allocator
 
 	for fullpath in slice.unique(fullpaths[:]) {
+		if request_is_cancelled() do return {}, false
 		runtime.arena_free_all(&arena)
 		context.allocator = runtime.arena_allocator(&arena)
 

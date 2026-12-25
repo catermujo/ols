@@ -1,11 +1,13 @@
 package server
 
-import "src:common"
-
+import "base:runtime"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:time"
+
+import "src:common"
 
 BuildCache :: struct {
 	loaded_pkgs: map[string]PackageCacheInfo,
@@ -18,6 +20,82 @@ PackageCacheInfo :: struct {
 
 @(thread_local)
 build_cache: BuildCache
+
+@(private = "file")
+pending_pkg_aliases_mutex: sync.Mutex
+
+@(private = "file")
+pending_pkg_aliases: map[string][dynamic]string
+
+@(private = "file")
+pending_pkg_aliases_ready: bool
+
+@(private = "file")
+clear_pending_package_aliases_locked :: proc() {
+	alloc := runtime.default_allocator()
+	for collection_name, alias_array in pending_pkg_aliases {
+		for alias in alias_array {
+			delete(alias, alloc)
+		}
+		delete(alias_array)
+		delete(collection_name, alloc)
+	}
+	delete(pending_pkg_aliases)
+	pending_pkg_aliases = {}
+	pending_pkg_aliases_ready = false
+}
+
+clear_pending_package_aliases :: proc() {
+	sync.mutex_lock(&pending_pkg_aliases_mutex)
+	defer sync.mutex_unlock(&pending_pkg_aliases_mutex)
+	clear_pending_package_aliases_locked()
+}
+
+set_pending_package_aliases :: proc(aliases: map[string][dynamic]string) {
+	sync.mutex_lock(&pending_pkg_aliases_mutex)
+	defer sync.mutex_unlock(&pending_pkg_aliases_mutex)
+	clear_pending_package_aliases_locked()
+	pending_pkg_aliases = aliases
+	pending_pkg_aliases_ready = true
+}
+
+flush_pending_package_aliases :: proc() {
+	sync.mutex_lock(&pending_pkg_aliases_mutex)
+	if !pending_pkg_aliases_ready {
+		sync.mutex_unlock(&pending_pkg_aliases_mutex)
+		return
+	}
+	pending := pending_pkg_aliases
+	pending_pkg_aliases = {}
+	pending_pkg_aliases_ready = false
+	sync.mutex_unlock(&pending_pkg_aliases_mutex)
+
+	clear_all_package_aliases()
+
+	alloc := runtime.default_allocator()
+	for collection_name, alias_array in pending {
+		matched_key := ""
+		for config_key in common.config.collections {
+			if config_key == collection_name {
+				matched_key = config_key
+				break
+			}
+		}
+		if matched_key != "" {
+			aliases := make([dynamic]string, 0, len(alias_array))
+			for alias in alias_array {
+				append(&aliases, strings.clone(alias))
+			}
+			build_cache.pkg_aliases[matched_key] = aliases
+		}
+		for alias in alias_array {
+			delete(alias, alloc)
+		}
+		delete(alias_array)
+		delete(collection_name, alloc)
+	}
+	delete(pending)
+}
 
 
 clear_all_package_aliases :: proc() {

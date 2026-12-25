@@ -23,6 +23,11 @@ cache: WorkspaceCache
 get_workspace_symbols :: proc(query: string) -> (workspace_symbols: []WorkspaceSymbol, ok: bool) {
 	spall.trace(#procedure, query)
 
+	limit :: 100
+	if workspace_index_has_entries() {
+		return workspace_index_search_symbols(query, limit)
+	}
+
 	if time.since(cache.time) > 20 * time.Second {
 		for pkg in cache.pkgs {
 			delete(pkg)
@@ -79,7 +84,6 @@ get_workspace_symbols :: proc(query: string) -> (workspace_symbols: []WorkspaceS
 		cache.time = time.now()
 	}
 
-	limit :: 100
 	symbols := make([dynamic]WorkspaceSymbol, 0, limit, context.temp_allocator)
 	if results, ok := fuzzy_search(query, cache.pkgs[:], "", resolve_fields = false, limit = limit); ok {
 		for result in results {
