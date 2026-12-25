@@ -86,10 +86,59 @@ Check_Overlay_File :: struct {
 @(private = "file")
 checker: Checker
 
+lock_checker_config :: proc() {
+	sync.mutex_lock(&checker.mutex)
+}
+
+unlock_checker_config :: proc() {
+	sync.mutex_unlock(&checker.mutex)
+}
+
+clone_config_profile :: proc(profile: common.ConfigProfile, allocator := context.temp_allocator) -> common.ConfigProfile {
+	cloned := common.ConfigProfile {
+		os                  = strings.clone(profile.os, allocator),
+		arch                = strings.clone(profile.arch, allocator),
+		name                = strings.clone(profile.name, allocator),
+		checker_path        = make([dynamic]string, 0, len(profile.checker_path), allocator),
+		checker_match_paths = make([dynamic]string, 0, len(profile.checker_match_paths), allocator),
+		exclude_path        = make([dynamic]string, 0, len(profile.exclude_path), allocator),
+		defines             = make(map[string]string, len(profile.defines), allocator),
+	}
+	for p in profile.checker_path {
+		append(&cloned.checker_path, strings.clone(p, allocator))
+	}
+	for p in profile.checker_match_paths {
+		append(&cloned.checker_match_paths, strings.clone(p, allocator))
+	}
+	for p in profile.exclude_path {
+		append(&cloned.exclude_path, strings.clone(p, allocator))
+	}
+	for k, v in profile.defines {
+		cloned.defines[strings.clone(k, allocator)] = strings.clone(v, allocator)
+	}
+	return cloned
+}
+
+saved_check_path_in_workspace :: proc(check_path: string, config: ^common.Config) -> bool {
+	if len(config.workspace_folders) == 0 do return true
+
+	for workspace in config.workspace_folders {
+		uri, ok := common.parse_uri(workspace.uri, context.temp_allocator)
+		if !ok do continue
+
+		rel, err := filepath.rel(uri.path, check_path, context.temp_allocator)
+		if err != nil do continue
+		rel, _ = filepath.replace_separators(rel, '/', context.temp_allocator)
+		if rel != ".." && !strings.has_prefix(rel, "../") do return true
+	}
+	return false
+}
+
 queue_check_request :: proc(mode: Check_Mode, path: string, config: ^common.Config) {
 	if !config.enable_diagnostics {
 		return
 	}
+	if mode == .Saved && !saved_check_path_in_workspace(path, config) do return
 	path := strings.clone(path, checker.allocator)
 
 	buffers := make([dynamic]Check_Buffer, 0, len(document_storage.documents), checker.allocator)
@@ -243,7 +292,7 @@ run_check_consumer :: proc(c: Consumer) {
 		}
 		sync.mutex_unlock(&checker.mutex)
 
-		semantics := check(batch.mode, batch.paths[:], batch.buffers, &common.config)
+		semantics := check(batch.mode, batch.paths[:], batch.buffers, &common.config, c.w)
 
 		// NOTE(bill): This is loaded first as it adds the hints for the untaken branches of `when` statements
 		if common.config.enable_compiler_semantics {
@@ -278,16 +327,10 @@ check_unused_imports :: proc(document: ^Document, config: ^common.Config, semant
 
 	spall.trace(#procedure, document.fullpath)
 
-	path := document.uri.path
-
-	when ODIN_OS == .Windows {
-		path = common.get_case_sensitive_path(path, context.temp_allocator)
-	}
-
-	uri := common.create_uri(path, context.temp_allocator)
+	document_uri := document.uri.uri
 
 	if len(document.imports) == 0 {
-		remove_diagnostics(.Unused, uri.uri)
+		remove_diagnostics(.Unused, document_uri)
 		return
 	}
 
@@ -300,14 +343,14 @@ check_unused_imports :: proc(document: ^Document, config: ^common.Config, semant
 		if semantics_only {
 			return
 		}
-		unused_imports = find_unused_imports(document, context.temp_allocator)
+		unused_imports = find_unused_imports_syntactic(document, context.temp_allocator)
 	}
 
-	remove_diagnostics(.Unused, uri.uri)
+	remove_diagnostics(.Unused, document_uri)
 	for imp in unused_imports {
 		add_diagnostics(
 			.Unused,
-			uri.uri,
+			document_uri,
 			Diagnostic {
 				range = common.get_token_range(imp.import_decl, document.ast.src),
 				severity = DiagnosticSeverity.Hint,
@@ -319,40 +362,134 @@ check_unused_imports :: proc(document: ^Document, config: ^common.Config, semant
 	}
 }
 
-resolve_check_paths :: proc(mode: Check_Mode, paths: []string, config: ^common.Config) -> []string {
-	if len(config.profile.checker_path) > 0 {
-		return config.profile.checker_path[:]
+Check_Target :: struct {
+	path: string,
+	profile_index: int, // -1 uses the selected default profile
+}
+
+normalize_checker_path :: proc(raw: string) -> string {
+	if raw == "" do return ""
+	result, _ := common.resolve_home_dir(raw, context.temp_allocator)
+	when ODIN_OS == .Windows {
+		if corrected := common.get_case_sensitive_path(result); corrected != "" do result = corrected
+	}
+	result, _ = filepath.replace_separators(result, '/', context.temp_allocator)
+	return path.clean(result, context.temp_allocator)
+}
+
+checker_match_prefix :: proc(file_path, raw_prefix: string) -> (int, bool) {
+	prefix := normalize_checker_path(raw_prefix)
+	if strings.has_suffix(prefix, "/**") do prefix = prefix[:len(prefix) - 3]
+	if prefix == "" do return 0, false
+	if file_path == prefix do return len(prefix), true
+	if prefix == "/" do return 1, strings.has_prefix(file_path, "/")
+	if strings.has_prefix(file_path, prefix) && len(file_path) > len(prefix) && file_path[len(prefix)] == '/' {
+		return len(prefix), true
+	}
+	return 0, false
+}
+
+select_checker_profile_index :: proc(config: ^common.Config, file_path: string) -> int {
+	best_index := -1
+	best_length := -1
+	for profile, i in config.checker_profiles {
+		for match_path in profile.checker_match_paths {
+			if length, matches := checker_match_prefix(file_path, match_path); matches && length > best_length {
+				best_index = i
+				best_length = length
+			}
+		}
+	}
+	return best_index
+}
+
+checker_profile_for_target :: proc(config: ^common.Config, index: int) -> ^common.ConfigProfile {
+	if index >= 0 && index < len(config.checker_profiles) do return &config.checker_profiles[index]
+	return &config.profile
+}
+
+resolve_check_targets :: proc(mode: Check_Mode, paths: []string, config: ^common.Config) -> []Check_Target {
+	results := make([dynamic]Check_Target, context.temp_allocator)
+	seen := make(map[Check_Target]struct{}, context.temp_allocator)
+
+	add_target :: proc(results: ^[dynamic]Check_Target, seen: ^map[Check_Target]struct{}, raw_path: string, index: int, config: ^common.Config) {
+		check_path := normalize_checker_path(raw_path)
+		if check_path == "" || check_path in config.checker_skip_packages do return
+		target := Check_Target{path = check_path, profile_index = index}
+		if target in seen^ do return
+		seen^[target] = {}
+		append(results, target)
 	}
 
-	if mode != .Workspace || config.enable_checker_only_saved {
-		results := make([dynamic]string, context.temp_allocator)
-		for p in paths {
-			if p == "" {
-				continue
-			}
-			dir := path.dir(p, context.temp_allocator)
-			if dir not_in config.checker_skip_packages && !slice.contains(results[:], dir) {
-				append(&results, dir)
+	if mode != .Workspace {
+		for raw_path in paths {
+			file_path := normalize_checker_path(raw_path)
+			if file_path == "" do continue
+			index := select_checker_profile_index(config, file_path)
+			profile := checker_profile_for_target(config, index)
+			if len(profile.checker_path) > 0 {
+				for check_path in profile.checker_path do add_target(&results, &seen, check_path, index, config)
+			} else {
+				add_target(&results, &seen, path.dir(file_path, context.temp_allocator), index, config)
 			}
 		}
 		return results[:]
 	}
 
-	if mode == .Workspace && config.enable_checker_workspace_diagnostics {
-		return fallback_find_odin_directories(config)
+	if len(config.profile.checker_path) > 0 {
+		for check_path in config.profile.checker_path do add_target(&results, &seen, check_path, -1, config)
+	} else if mode == .Workspace && !config.enable_checker_only_saved && config.enable_checker_workspace_diagnostics {
+		for check_path in fallback_find_odin_directories(config) do add_target(&results, &seen, check_path, -1, config)
 	}
+	return results[:]
+}
 
-	return {}
+Check_Job :: struct {
+	paths: []string,
+	profile_index: int,
+}
+
+resolve_check_jobs :: proc(targets: []Check_Target, use_workspace: bool) -> []Check_Job {
+	jobs := make([dynamic]Check_Job, 0, len(targets), context.temp_allocator)
+	dirs := make([dynamic]string, 0, len(targets), context.temp_allocator)
+	dirs_len := 0
+	profile_index := -1
+	MAX_WORKSPACE_PATHS_LEN :: 16384
+	for target in targets {
+		if !use_workspace || filepath.ext(target.path) == ".odin" {
+			paths := make([]string, 1, context.temp_allocator)
+			paths[0] = target.path
+			append(&jobs, Check_Job{paths, target.profile_index})
+			continue
+		}
+		if len(dirs) > 0 && (profile_index != target.profile_index ||
+		                     dirs_len + len(target.path) > MAX_WORKSPACE_PATHS_LEN) {
+			append(&jobs, Check_Job{dirs[:], profile_index})
+			dirs = make([dynamic]string, 0, len(targets), context.temp_allocator)
+			dirs_len = 0
+		}
+		profile_index = target.profile_index
+		append(&dirs, target.path)
+		dirs_len += len(target.path) + 3
+	}
+	if len(dirs) > 0 {
+		append(&jobs, Check_Job{dirs[:], profile_index})
+	}
+	return jobs[:]
 }
 
 CheckProcess :: struct {
+	path:     string,
 	process:  os.Process,
 	reader:   ^os.File,
 	finished: bool,
 	buffer:   [dynamic]u8,
 }
 
-check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, config: ^common.Config) -> (semantics: []string) {
+@(private = "file")
+check_progress_id: int
+
+check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, config: ^common.Config, writer: ^Writer) -> (semantics: []string) {
 	write_overlay :: proc(o: ^Check_Overlay, buffers: []Check_Buffer) -> string {
 		dir := checker_dir()
 		if len(buffers) == 0 || dir == "" {
@@ -403,11 +540,27 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 		}
 		return path
 	}
+	snapshot_config := config^
+	lock_checker_config()
+	snapshot_config.profile = clone_config_profile(config.profile, context.temp_allocator)
+	snapshot_config.checker_profiles = make([dynamic]common.ConfigProfile, 0, len(config.checker_profiles), context.temp_allocator)
+	for p in config.checker_profiles {
+		append(&snapshot_config.checker_profiles, clone_config_profile(p, context.temp_allocator))
+	}
+	unlock_checker_config()
 
-	paths := resolve_check_paths(mode, check_paths, config)
+	targets := resolve_check_targets(mode, check_paths, &snapshot_config)
 
-	if len(paths) == 0 {
+	if len(targets) == 0 {
 		return
+	}
+	progress_token := ""
+	completed_checks := 0
+	if mode == .Saved && config.work_done_progress && writer != nil {
+		check_progress_id += 1
+		progress_token = fmt.tprintf("OLS_RECHECK_SAVE_%d", check_progress_id)
+		progress_create(progress_token, writer)
+		progress_begin(progress_token, "Rechecking package", "Starting check", 0, writer)
 	}
 
 	clear_diagnostics(.Check)
@@ -426,38 +579,12 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 		append(&collections, fmt.aprintf("-collection:%v=%v", k, v))
 	}
 
-	jobs := make([dynamic][]string, 0, len(paths), context.temp_allocator)
-	overlay := ""
 	use_workspace := command != checker.odin_without_workspace
+	overlay := ""
 	if use_workspace {
 		overlay = write_overlay(&checker.overlay, buffers)
-
-		// NOTE(bill): This is here just to keep the command line well within Windows' limit of 32767 characters
-		MAX_WORKSPACE_PATHS_LEN :: 16384
-
-		dirs := make([dynamic]string, 0, len(paths), context.temp_allocator)
-		dirs_len := 0
-		for p, i in paths {
-			if filepath.ext(p) == ".odin" {
-				append(&jobs, paths[i:i + 1])
-				continue
-			}
-			if dirs_len + len(p) > MAX_WORKSPACE_PATHS_LEN && len(dirs) > 0 {
-				append(&jobs, dirs[:])
-				dirs = make([dynamic]string, 0, len(paths), context.temp_allocator)
-				dirs_len = 0
-			}
-			append(&dirs, p)
-			dirs_len += len(p) + 3
-		}
-		if len(dirs) > 0 {
-			append(&jobs, dirs[:])
-		}
-	} else {
-		for _, i in paths {
-			append(&jobs, paths[i:i + 1])
-		}
 	}
+	jobs := resolve_check_jobs(targets, use_workspace)
 
 	max_concurrent_checks := max(1, os.get_processor_core_count())
 	processes := make([dynamic]CheckProcess, 0, len(jobs))
@@ -469,6 +596,7 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 	next_index := 0
 	running_count := 0
 	start := time.now()
+	timed_out := false
 
 	for running_count > 0 || next_index < len(jobs) {
 		for running_count < max_concurrent_checks && next_index < len(jobs) {
@@ -477,19 +605,29 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 				semantics_file = fmt.tprintf("%s/semantics-%d.cbor", checker_dir(), next_index)
 				_ = os.remove(semantics_file)
 			}
-			p, ok := start_check_process(command, jobs[next_index], collections[:], overlay, semantics_file, config)
+			job := jobs[next_index]
+			check_path := job.paths[0]
+			profile := checker_profile_for_target(&snapshot_config, job.profile_index)
+			p, ok := start_check_process(command, job.paths, collections[:], overlay, semantics_file, config, profile)
 			next_index += 1
 			if !ok {
+				completed_checks += 1
 				continue
 			}
 			if semantics_file != "" {
 				append(&exported, semantics_file)
 			}
+			p.path = check_path
 			append(&processes, p)
 			running_count += 1
+			if progress_token != "" {
+				progress_report(progress_token, fmt.tprintf("Checking %s", filepath.base(check_path)),
+					completed_checks * 100 / len(jobs), writer)
+			}
 		}
 
 		if time.since(start) > 20 * time.Second {
+			timed_out = true
 			log.error("`odin check` timed out")
 			for &p in processes {
 				if !p.finished {
@@ -523,6 +661,12 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 
 			p.finished = true
 			running_count -= 1
+			completed_checks += 1
+			if progress_token != "" {
+				progress_report(progress_token,
+					fmt.tprintf("Checked %s (%d/%d)", filepath.base(p.path), completed_checks, len(jobs)),
+					completed_checks * 100 / len(jobs), writer)
+			}
 
 			for {
 				n, read_err := os.read(p.reader, buf[:])
@@ -575,7 +719,10 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 		log.infof("`%s` has no `-workspace` or `-overlay`, so packages are checked one at a time from disk", command)
 		delete(checker.odin_without_workspace, checker.allocator)
 		checker.odin_without_workspace = strings.clone(command, checker.allocator)
-		return check(mode, check_paths, buffers, config)
+		if progress_token != "" {
+			progress_end(progress_token, "Retrying packages from disk", writer)
+		}
+		return check(mode, check_paths, buffers, config, writer)
 	}
 
 	DiagnosticKey :: struct {
@@ -645,6 +792,13 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 		}
 
 	}
+	if progress_token != "" {
+		message := "Recheck done"
+		if timed_out {
+			message = "Recheck timed out"
+		}
+		progress_end(progress_token, message, writer)
+	}
 
 	return exported[:]
 }
@@ -658,6 +812,7 @@ start_check_process :: proc(
 	overlay:     string,
 	semantics:   string,
 	config:      ^common.Config,
+	profile: ^common.ConfigProfile,
 ) -> (
 	CheckProcess,
 	bool,
@@ -669,7 +824,7 @@ start_check_process :: proc(
 	for c in collections {
 		append(&cmd, c)
 	}
-	for k, v in config.profile.defines {
+	for k, v in profile.defines {
 		append(&cmd, fmt.tprintf("-define:%s=%s", k, v))
 	}
 	append(&cmd, entry_point_opt, "-json-errors")

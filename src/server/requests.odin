@@ -106,21 +106,22 @@ thread_request_main :: proc(data: rawptr) {
 			#partial switch v in id_value {
 			case json.String:
 				id = v
-				//Hack to support dynamic registering without changing too much
-				if v == "REGISTER_DYNAMIC_CAPABILITIES" {
-					json.destroy_value(root)
-					continue
-				}
 			case json.Integer:
 				id = v
 			case:
 				id = 0
 			}
 		}
+		method_value, has_method := root["method"]
+		if !has_method {
+			json.destroy_value(root)
+			free_all(context.temp_allocator)
+			continue
+		}
 
 		sync.mutex_lock(&requests_mutex)
 
-		method := root["method"].(json.String)
+		method := method_value.(json.String)
 
 		spall.trace("request", fmt.tprint(method, id))
 
@@ -393,6 +394,40 @@ call :: proc(value: json.Value, id: RequestId, writer: ^Writer, config: ^common.
 	}
 }
 
+resolve_checker_config_path :: proc(raw, root: string) -> string {
+	expanded, _ := common.resolve_home_dir(raw, context.temp_allocator)
+	if filepath.is_abs(expanded) {
+		return strings.clone(expanded, context.allocator)
+	}
+	return path.join({root, expanded}, context.allocator)
+}
+
+destroy_config_profile :: proc(profile: ^common.ConfigProfile, allocator := context.allocator) {
+	delete(profile.name, allocator)
+	if profile.os != "" && raw_data(profile.os) != raw_data(os_enum_to_string[ODIN_OS]) {
+		delete(profile.os, allocator)
+	}
+	delete(profile.arch, allocator)
+	for p in profile.checker_path {
+		delete(p, allocator)
+	}
+	delete(profile.checker_path)
+	for p in profile.checker_match_paths {
+		delete(p, allocator)
+	}
+	delete(profile.checker_match_paths)
+	for p in profile.exclude_path {
+		delete(p, allocator)
+	}
+	delete(profile.exclude_path)
+	for k, v in profile.defines {
+		delete(k, allocator)
+		delete(v, allocator)
+	}
+	delete(profile.defines)
+	profile^ = {}
+}
+
 read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfig, uri: common.Uri) {
 	if v, ok := ols_config.enable_parser_errors.(bool); ok {
 		config.enable_parser_errors = v
@@ -504,36 +539,52 @@ read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfi
 		config.struct_fields_underscore_visibility = .Private_Package
 	}
 
-	for profile in ols_config.profiles {
-		if ols_config.profile == profile.name {
-			config.profile.checker_path = make([dynamic]string, len(profile.checker_path))
-			config.profile.exclude_path = make([dynamic]string, len(profile.exclude_path))
-
-			for checker_path, i in profile.checker_path {
-				config.profile.checker_path[i] = path.join(elems = {uri.path, checker_path})
+	lock_checker_config()
+	if len(ols_config.profiles) > 0 {
+		destroy_config_profile(&config.profile)
+		for &existing in config.checker_profiles {
+			destroy_config_profile(&existing)
+		}
+		delete(config.checker_profiles)
+		config.checker_profiles = make([dynamic]common.ConfigProfile, 0, len(ols_config.profiles), context.allocator)
+		for profile in ols_config.profiles {
+			resolved := common.ConfigProfile {
+				name = strings.clone(profile.name, context.allocator),
+				os = strings.clone(profile.os, context.allocator),
+				arch = strings.clone(profile.arch, context.allocator),
+				checker_path = make([dynamic]string, context.allocator),
+				checker_match_paths = make([dynamic]string, context.allocator),
+				exclude_path = make([dynamic]string, context.allocator),
+				defines = make(map[string]string, context.allocator),
 			}
-			for exclude_path, i in profile.exclude_path {
-				config.profile.exclude_path[i] = path.join(elems = {uri.path, exclude_path})
+			for checker_path in profile.checker_path {
+				append(&resolved.checker_path, resolve_checker_config_path(checker_path, uri.path))
 			}
-
-			config.profile.os = strings.clone(profile.os)
-			config.profile.arch = strings.clone(profile.arch)
-
+			for match_path in profile.checker_match_paths {
+				append(&resolved.checker_match_paths, resolve_checker_config_path(match_path, uri.path))
+			}
+			for exclude_path in profile.exclude_path {
+				append(&resolved.exclude_path, path.join({uri.path, exclude_path}, context.allocator))
+			}
 			for key, value in profile.defines {
-				config.profile.defines[strings.clone(key)] = strings.clone(value)
+				resolved.defines[strings.clone(key, context.allocator)] = strings.clone(value, context.allocator)
 			}
-
-			break
+			append(&config.checker_profiles, resolved)
+			if ols_config.profile == profile.name {
+				destroy_config_profile(&config.profile)
+				config.profile = clone_config_profile(resolved, context.allocator)
+			}
 		}
 	}
 
 	if config.profile.os == "" {
-		config.profile.os = os_enum_to_string[ODIN_OS]
+		config.profile.os = strings.clone(os_enum_to_string[ODIN_OS], context.allocator)
 	}
 
 	if config.profile.arch == "" {
 		config.profile.arch = fmt.aprint(ODIN_ARCH)
 	}
+	unlock_checker_config()
 
 	config.checker_targets = slice.clone(ols_config.checker_targets, context.allocator)
 
@@ -551,6 +602,8 @@ read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfi
 	config.enable_fake_method = ols_config.enable_fake_methods.(bool) or_else config.enable_fake_method
 	config.enable_overload_resolution =
 		ols_config.enable_overload_resolution.(bool) or_else config.enable_overload_resolution
+	config.enable_definition_skip_aliases =
+		ols_config.enable_definition_skip_aliases.(bool) or_else config.enable_definition_skip_aliases
 
 	// Delete overriding collections.
 	for it in ols_config.collections {
@@ -572,7 +625,7 @@ read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfi
 	for it in ols_config.collections {
 		forward_path, _ := filepath.replace_separators(it.path, '/', context.temp_allocator)
 
-		forward_path = common.resolve_home_dir(forward_path, context.temp_allocator)
+		forward_path, _ = common.resolve_home_dir(forward_path, context.temp_allocator)
 
 		final_path := ""
 
@@ -620,7 +673,7 @@ resolve_default_collections :: proc(config: ^common.Config, uri: common.Uri) {
 	if config.odin_root_override != "" {
 		odin_core_env = config.odin_root_override
 		if !filepath.is_abs(odin_core_env) {
-			odin_core_env = path.join({uri.path, odin_core_env})
+			odin_core_env = path.join({uri.path, odin_core_env}, context.temp_allocator)
 		}
 	} else {
 		odin_bin := "odin" if config.odin_command == "" else config.odin_command
@@ -628,7 +681,7 @@ resolve_default_collections :: proc(config: ^common.Config, uri: common.Uri) {
 		// If we don't have an absolute path
 		if !filepath.is_abs(odin_bin) {
 			// Join with the project path
-			tmp_path := path.join(elems = {uri.path, odin_bin})
+			tmp_path := path.join(elems = {uri.path, odin_bin}, allocator = context.temp_allocator)
 			if os.is_file(tmp_path) {
 				odin_bin = tmp_path
 			}
@@ -725,6 +778,7 @@ request_initialize :: proc(
 	}
 
 	config.client_name = strings.clone(initialize_params.clientInfo.name)
+	config.work_done_progress = initialize_params.capabilities.window.workDoneProgress
 	config.workspace_folders = make([dynamic]common.WorkspaceFolder)
 
 	for s in initialize_params.workspaceFolders {
@@ -765,6 +819,8 @@ request_initialize :: proc(
 	config.odin_command = ""
 	config.checker_args = ""
 	config.enable_fake_method = false
+	config.enable_overload_resolution = true
+	config.enable_definition_skip_aliases = true
 	config.enable_procedure_snippet = true
 	config.enable_checker_only_saved = true
 	config.enable_checker_workspace_diagnostics = false
@@ -899,7 +955,6 @@ request_initialize :: proc(
 		},
 		id = id,
 	)
-
 	/*
 		Add runtime package
 	*/
@@ -943,7 +998,7 @@ get_builtin_path :: proc(allocator := context.allocator) -> string {
 	}
 	env_var_name :: "OLS_BUILTIN_FOLDER"
 	if env := os.get_env(env_var_name, context.temp_allocator); env != "" {
-		env = common.resolve_home_dir(env, context.temp_allocator)
+		env, _ = common.resolve_home_dir(env, context.temp_allocator)
 		append(&search_paths, env)
 	}
 	for path in search_paths {
@@ -1243,6 +1298,10 @@ notification_did_open :: proc(
 	}
 
 	document := document_get(open_params.textDocument.uri)
+	if document == nil {
+		return .InternalError
+	}
+	defer document_release(document)
 	if document != nil {
 		document.version = open_params.textDocument.version
 	}
@@ -1303,6 +1362,7 @@ notification_did_change :: proc(
 		document := document_get(change_params.textDocument.uri)
 		if document != nil {
 			check_unused_imports(document, config)
+			document_release(document)
 		}
 		push_diagnostics(writer)
 	}
@@ -1367,10 +1427,6 @@ notification_did_save :: proc(
 		return .ParseError
 	}
 
-	if result := index_file(uri, save_params.text); result != .None {
-		return result
-	}
-
 	fullpath := uri.path
 
 	when ODIN_OS == .Windows {
@@ -1385,6 +1441,23 @@ notification_did_save :: proc(
 	queue_check_request(.Saved, corrected_uri.path, config)
 
 	document := document_get(save_params.textDocument.uri)
+	if document != nil {
+		defer document_release(document)
+	}
+
+	save_text := save_params.text
+	if "text" not_in params_object {
+		if document != nil {
+			save_text = string(document.text[:document.used_text])
+		} else if data, err := os.read_entire_file(uri.path, context.temp_allocator); err == nil {
+			save_text = string(data)
+		}
+	}
+
+	if result := index_file(uri, save_text); result != .None {
+		return result
+	}
+
 	if document != nil && (!config.enable_compiler_semantics || !sync.atomic_load(&semantics_store.loaded)) {
 		check_unused_imports(document, config)
 	}
@@ -1686,7 +1759,7 @@ request_rename :: proc(params: json.Value, id: RequestId, config: ^common.Config
 	}
 
 	workspace_edit: WorkspaceEdit
-	workspace_edit, ok = get_rename(document, rename_param.newName, rename_param.position)
+	workspace_edit, ok = get_rename(document, rename_param.newName, rename_param.position, config)
 
 	if !ok {
 		return .InternalError
@@ -1734,6 +1807,7 @@ request_references :: proc(
 		document,
 		reference_param.position,
 		include_declaration = reference_param.ctx.includeDeclaration,
+		config = config,
 	)
 
 	if !ok {
@@ -1772,7 +1846,7 @@ request_highlights :: proc(
 	}
 
 	locations: []common.Location
-	locations, ok = get_references(document, highlight_param.position, true)
+	locations, ok = get_references(document, highlight_param.position, true, config = config)
 
 	if !ok {
 		return .InternalError
@@ -1846,16 +1920,20 @@ notification_did_change_watched_files :: proc(
 
 	package_aliases_changed := false
 	for change in did_change_watched_files_params.changes {
+		uri, ok := common.parse_uri(change.uri, context.temp_allocator)
+		if !ok {
+			continue
+		}
+		if document := &document_storage.documents[uri.path]; document != nil && document.client_owned {
+			continue
+		}
+
 		if change.type == cast(int)FileChangeType.Deleted {
-			if uri, ok := common.parse_uri(change.uri, context.temp_allocator); ok {
-				remove_index_file(uri)
-			}
+			remove_index_file(uri)
 			package_aliases_changed = true
 		} else {
-			if uri, ok := common.parse_uri(change.uri, context.temp_allocator); ok {
-				if data, err := os.read_entire_file(uri.path, context.temp_allocator); err == nil {
-					index_file(uri, cast(string)data)
-				}
+			if data, err := os.read_entire_file(uri.path, context.temp_allocator); err == nil {
+				index_file(uri, cast(string)data)
 			}
 			if change.type == cast(int)FileChangeType.Created {
 				package_aliases_changed = true
@@ -1880,10 +1958,6 @@ notification_workspace_did_change_configuration :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	if config.workspace_folders == nil {
-		return .None
-	}
-
 	params_object, ok := params.(json.Object)
 
 	if !ok {
@@ -1899,10 +1973,14 @@ notification_workspace_did_change_configuration :: proc(
 	previous_skip_hidden_paths := config.enable_auto_import_skip_hidden_paths
 	ols_config := workspace_config_params.settings
 
-	if uri, ok := common.parse_uri(config.workspace_folders[0].uri, context.temp_allocator); ok {
-		read_ols_initialize_options(config, ols_config, uri)
-		resolve_default_collections(config, uri)
+	workspace_uri: common.Uri
+	if len(config.workspace_folders) > 0 {
+		if uri, ok := common.parse_uri(config.workspace_folders[0].uri, context.temp_allocator); ok {
+			workspace_uri = uri
+		}
 	}
+	read_ols_initialize_options(config, ols_config, workspace_uri)
+	resolve_default_collections(config, workspace_uri)
 	refresh_package_aliases_if_hidden_paths_changed(previous_skip_hidden_paths, config)
 
 	if config.enable_checker_workspace_diagnostics {

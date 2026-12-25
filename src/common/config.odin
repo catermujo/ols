@@ -1,12 +1,13 @@
 package common
 
 ConfigProfile :: struct {
-	os:           string,
-	arch:         string,
-	name:         string,
-	checker_path: [dynamic]string,
-	defines:      map[string]string,
-	exclude_path: [dynamic]string,
+	os:                  string,
+	arch:                string,
+	name:                string,
+	checker_path:        [dynamic]string,
+	checker_match_paths: [dynamic]string,
+	defines:             map[string]string,
+	exclude_path:        [dynamic]string,
 }
 
 StructFieldUnderscoreMeaning :: enum {
@@ -21,6 +22,7 @@ Config :: struct {
 	completion_insert_replace_support:       bool,
 	hover_support_md:                        bool,
 	signature_offset_support:                bool,
+	work_done_progress:                      bool,
 	collections:                             map[string]string,
 	running:                                 bool,
 	verbose:                                 bool,
@@ -46,6 +48,7 @@ Config :: struct {
 	enable_import_fixer:                     bool,
 	enable_fake_method:                      bool,
 	enable_overload_resolution:              bool,
+	enable_definition_skip_aliases:          bool,
 	enable_procedure_snippet:                bool,
 	enable_checker_only_saved:               bool,
 	enable_checker_workspace_diagnostics:    bool,
@@ -74,6 +77,7 @@ Config :: struct {
 	completion_exclude_attributes:           map[string]struct{},
 	client_name:                             string,
 	profile:                                 ConfigProfile,
+	checker_profiles:                        [dynamic]ConfigProfile,
 	builtin_path:                            string,
 }
 

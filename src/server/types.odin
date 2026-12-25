@@ -41,6 +41,7 @@ RequestMessage :: struct {
 	id:      RequestId,
 	params:  union {
 		RegistrationParams,
+		WorkDoneProgressCreateParams,
 	},
 }
 
@@ -74,6 +75,7 @@ NotificationPublishDiagnosticsParams :: struct {
 NotificationParams :: union {
 	NotificationLoggingParams,
 	NotificationPublishDiagnosticsParams,
+	ProgressParams,
 }
 
 Notification :: struct {
@@ -120,6 +122,10 @@ Registration :: struct {
 
 RegistrationParams :: struct {
 	registrations: []Registration,
+}
+
+WorkDoneProgressCreateParams :: struct {
+	token: string,
 }
 
 ClientInfo :: struct {
@@ -222,6 +228,39 @@ ClientCapabilities :: struct {
 	textDocument: TextDocumentClientCapabilities,
 	general:      GeneralClientCapabilities,
 	workspace:    WorkspaceCapabilities,
+	window:       WindowClientCapabilities,
+}
+
+WindowClientCapabilities :: struct {
+	workDoneProgress: bool,
+}
+
+WorkDoneProgressBegin :: struct {
+	kind:        string,
+	title:       string,
+	cancellable: bool,
+	message:     string,
+	percentage:  int,
+}
+
+WorkDoneProgressReport :: struct {
+	kind:       string,
+	message:    string,
+	percentage: int,
+}
+
+WorkDoneProgressEnd :: struct {
+	kind:    string,
+	message: string,
+}
+
+ProgressParams :: struct {
+	token: string,
+	value: union {
+		WorkDoneProgressBegin,
+		WorkDoneProgressReport,
+		WorkDoneProgressEnd,
+	},
 }
 
 WorkspaceCapabilities :: struct {
@@ -429,6 +468,7 @@ OlsConfig :: struct {
 	enable_document_symbols:                 Maybe(bool),
 	enable_fake_methods:                     Maybe(bool),
 	enable_overload_resolution:              Maybe(bool),
+	enable_definition_skip_aliases:          Maybe(bool),
 	enable_references:                       Maybe(bool),
 	enable_document_highlights:              Maybe(bool),
 	enable_document_links:                   Maybe(bool),

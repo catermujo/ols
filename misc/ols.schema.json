@@ -155,7 +155,12 @@
 		"enable_overload_resolution": {
 			"type": "boolean",
 			"description": "Enable go-to-definition to resolve overloaded procedures from procedure groups based on call arguments.",
-			"default": false
+			"default": true
+		},
+		"enable_definition_skip_aliases": {
+			"type": "boolean",
+			"description": "Make navigation and rename follow direct and chained aliases to their underlying named declaration.",
+			"default": true
 		},
 		"enable_document_links": {
 			"type": "boolean",
@@ -249,6 +254,13 @@
 					"checker_path": {
 						"type": "array",
 						"description": "List of paths where to run the checker.",
+						"items": {
+							"type": "string"
+						}
+					},
+					"checker_match_paths": {
+						"type": "array",
+						"description": "Saved-file path prefixes that select this checker profile. The longest match wins.",
 						"items": {
 							"type": "string"
 						}
