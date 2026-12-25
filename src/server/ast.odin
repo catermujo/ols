@@ -436,7 +436,7 @@ collect_value_decl :: proc(
 	if !is_value_decl {
 		return
 	}
-	comment, _ := get_file_comment(file, value_decl.pos.line)
+	comment, _ := get_file_comment(file, int(value_decl.pos.line))
 	attributes := merge_attributes(value_decl.attributes[:], foreign_attrs)
 
 	global_expr := GlobalExpr {
@@ -587,21 +587,27 @@ collect_when_body :: proc(
 	}
 }
 
-collect_globals :: proc(file: ast.File) -> []GlobalExpr {
+collect_globals :: proc(file: ast.File, include_conditional_file := false) -> []GlobalExpr {
 
 	spall.trace(#procedure, file.fullpath)
 
 	file_tags := parser.parse_file_tags(file, context.temp_allocator)
-	if !should_collect_file(file_tags) {
-		return {}
+	tag_expr_map: map[string]When_Expr
+	if has_file_when_tag(file) {
+		tag_expr_map = make_when_expr_map()
+		register_when_consts_from_file(&tag_expr_map, file)
+		needed := make([dynamic]string, context.temp_allocator)
+		for tag in file.tags do append_when_tag_identifiers(&needed, tag.text)
+		register_when_consts_from_package(&tag_expr_map, file, needed[:])
 	}
+	if file_tags.ignore do return {}
+	if !include_conditional_file && !should_collect_file(file_tags, file, tag_expr_map) do return {}
 
 	exprs := make([dynamic]GlobalExpr, context.temp_allocator)
 	defer shrink(&exprs)
 
 	// Declaration-order const fold for when conditions (e.g. MAP_ENABLED :: !ODIN_BEDROCK).
 	when_expr_map := make_when_expr_map()
-
 	for decl in file.decls {
 		if value_decl, ok := decl.derived.(^ast.Value_Decl); ok {
 			collect_value_decl(&exprs, file, file_tags, decl, {})
@@ -631,8 +637,8 @@ get_ast_node_string :: proc(node: ^ast.Node, src: string) -> string {
 	return strings.trim_prefix(src[node.pos.offset:node.end.offset], "$")
 }
 get_ast_node_string_safe :: proc(node: ^ast.Node, src: string) -> (str: string, ok: bool) #optional_ok {
-	if node.pos.offset >= len(src) do return
-	if node.end.offset >= len(src) do return
+	if int(node.pos.offset) >= len(src) do return
+	if int(node.end.offset) >= len(src) do return
 	return get_ast_node_string(node, src), true
 }
 
@@ -724,7 +730,6 @@ free_ast_comment :: proc(a: ^ast.Comment_Group, allocator: mem.Allocator) {
 	}
 	for t in a.list {
 		delete(t.text, allocator)
-		delete(t.pos.file, allocator)
 	}
 	delete(a.list, allocator)
 	free(a, allocator)
@@ -841,6 +846,10 @@ free_ast_node :: proc(node: ^ast.Node, allocator: mem.Allocator) {
 		free_ast(n.results, allocator)
 	case ^ast.Defer_Stmt:
 		free_ast(n.stmt, allocator)
+	case ^ast.With_Stmt:
+		free_ast(n.label, allocator)
+		free_ast(n.opener, allocator)
+		free_ast(n.body, allocator)
 	case ^ast.For_Stmt:
 		free_ast(n.label, allocator)
 		free_ast(n.unroll_args, allocator)
@@ -909,6 +918,7 @@ free_ast_node :: proc(node: ^ast.Node, allocator: mem.Allocator) {
 		free_ast(n.type, allocator)
 		free_ast(n.specialization, allocator)
 	case ^ast.Proc_Type:
+		free_ast(n.captures, allocator)
 		free_ast(n.params, allocator)
 		free_ast(n.results, allocator)
 	case ^ast.Pointer_Type:
@@ -1219,6 +1229,12 @@ node_equal_node :: proc(a, b: ^ast.Node) -> bool {
 			ret &= node_equal(n.args, m.args)
 			return ret
 		}
+	case ^ast.Proc_Lit:
+		if n, ok := a.derived.(^ast.Proc_Lit); ok {
+			ret := node_equal(n.type, m.type)
+			ret &= node_equal(n.where_clauses, m.where_clauses)
+			return ret
+		}
 	case ^ast.Bit_Field_Type:
 		if n, ok := a.derived.(^ast.Bit_Field_Type); ok {
 			if len(n.fields) != len(m.fields) do return false
@@ -1311,6 +1327,13 @@ build_string_node :: proc(node: ^ast.Node, builder: ^strings.Builder, remove_poi
 		build_string(n.expr, builder, remove_pointers)
 	case ^ast.Proc_Lit:
 		build_string(n.type, builder, remove_pointers)
+		if len(n.where_clauses) > 0 {
+			strings.write_string(builder, " where ")
+			for clause, i in n.where_clauses {
+				build_string(clause, builder, remove_pointers)
+				if i+1 < len(n.where_clauses) do strings.write_string(builder, ", ")
+			}
+		}
 		build_string(n.body, builder, remove_pointers)
 	case ^ast.Comp_Lit:
 		build_string(n.type, builder, remove_pointers)
@@ -1550,7 +1573,7 @@ get_file_comment :: proc(
 	// TODO: linear scan might be a bit slow for files with lots of comments?
 	for i := start_index; i < len(file.comments); i += 1 {
 		c := file.comments[i]
-		if c.pos.line == line {
+		if int(c.pos.line) == line {
 			for item, j in c.list {
 				comment := new_type(ast.Comment_Group, item.pos, parser.end_pos(item), allocator)
 				if j == len(c.list) - 1 {
@@ -1579,11 +1602,11 @@ get_file_doc :: proc(
 ) {
 	for i := start_index; i < len(file.comments); i += 1 {
 		c := file.comments[i]
-		if c.end.line == end_line {
+		if int(c.end.line) == end_line {
 			docs := new_type(ast.Comment_Group, c.pos, c.end, allocator)
 			if start_line != -1 {
 				for item, j in c.list {
-					if item.pos.line >= start_line {
+					if int(item.pos.line) >= start_line {
 						docs.list = c.list[j:]
 						return docs, i
 					}
@@ -1616,16 +1639,16 @@ get_field_docs_and_comments :: proc(
 		doc: ^ast.Comment_Group
 		comment: ^ast.Comment_Group
 
-		if n.pos.line == prev_line {
+		if int(n.pos.line) == prev_line {
 			// if we're on the same line, just add the previous docs and comments
 			doc = docs[i - 1]
 			comment = comments[i - 1]
 		} else {
 			// Check to see if there's space below the previous field for a comment
-			if n.pos.line - 1 > prev_line {
+			if int(n.pos.line) - 1 > prev_line {
 				doc, last_doc = get_file_doc(
 					file,
-					n.pos.line - 1,
+					int(n.pos.line - 1),
 					start_line = prev_line + 1,
 					start_index = last_doc + 1,
 					allocator = allocator,
@@ -1634,7 +1657,7 @@ get_field_docs_and_comments :: proc(
 
 			comment, last_comment = get_file_comment(
 				file,
-				n.pos.line,
+				int(n.pos.line),
 				start_index = last_comment + 1,
 				allocator = allocator,
 			)
@@ -1642,7 +1665,7 @@ get_field_docs_and_comments :: proc(
 
 		append(&docs, doc)
 		append(&comments, comment)
-		prev_line = n.pos.line
+		prev_line = int(n.pos.line)
 	}
 
 

@@ -231,6 +231,14 @@ resolve_type_comp_literal :: proc(
 		}
 
 		if field_value, ok := elem.derived.(^ast.Field_Value); ok { 	//named
+			if comp_lit, _, ok := unwrap_comp_literal(field_value.field); ok {
+				if s, ok := current_symbol.value.(SymbolMapValue); ok {
+					if symbol, ok := resolve_type_expression(ast_context, s.key); ok {
+						return resolve_type_comp_literal(ast_context, position_context, symbol, comp_lit)
+					}
+				}
+			}
+
 			if comp_lit, ref_n, ok := unwrap_comp_literal(field_value.value); ok {
 				if comp_lit.type != nil {
 					if symbol, ok := resolve_type_expression(ast_context, comp_lit.type); ok {
@@ -291,6 +299,10 @@ resolve_type_comp_literal :: proc(
 					}
 				} else if s, ok := current_symbol.value.(SymbolFixedArrayValue); ok {
 					if symbol, ok := resolve_type_expression(ast_context, s.expr); ok {
+						return resolve_type_comp_literal(ast_context, position_context, symbol, comp_lit)
+					}
+				} else if s, ok := current_symbol.value.(SymbolMapValue); ok {
+					if symbol, ok := resolve_type_expression(ast_context, s.value); ok {
 						return resolve_type_comp_literal(ast_context, position_context, symbol, comp_lit)
 					}
 				}
@@ -415,6 +427,10 @@ resolve_base_symbol :: proc(ast_context: ^AstContext, symbol: Symbol, bypass_dis
 			}
 		}
 		if expr == nil {
+			#partial switch _ in symbol.value {
+			case SymbolStructValue, SymbolEnumValue, SymbolUnionValue, SymbolBitSetValue, SymbolBitFieldValue:
+				return symbol
+			}
 			expr = symbol_to_expr(symbol, file, context.temp_allocator)
 		}
 	}
@@ -1011,7 +1027,7 @@ untyped_basic_match_score :: proc(
 	return score, true, true
 }
 
-proc_field_type_for_call :: proc(field: ^ast.Field) -> (type: ^ast.Expr, ok: bool) #optional_ok {
+proc_field_type_for_call :: proc(field: ^ast.Field) -> (type: ^ast.Expr, is_variadic: bool) {
 	if field == nil {
 		return nil, false
 	}
@@ -1036,7 +1052,7 @@ proc_field_from_list_at :: proc(fields: []^ast.Field, index: int) -> (field: ^as
 	return nil, false
 }
 
-get_proc_return_type_from_index :: proc(fields: []^ast.Field, index: int) -> (type: ^ast.Expr, ok: bool) #optional_ok {
+get_proc_return_type_from_index :: proc(fields: []^ast.Field, index: int) -> (type: ^ast.Expr, is_variadic: bool) {
 	field := proc_field_from_list_at(fields, index) or_return
 	return proc_field_type_for_call(field)
 }
@@ -1132,8 +1148,8 @@ proc_symbols_compatible :: proc(ast_context: ^AstContext, actual, expected: Symb
 	for i in 0 ..< a_args {
 		af := get_proc_arg_type_from_index(a, i) or_continue
 		bf := get_proc_arg_type_from_index(b, i) or_continue
-		at := proc_field_type_for_call(af)
-		bt := proc_field_type_for_call(bf)
+		at, _ := proc_field_type_for_call(af)
+		bt, _ := proc_field_type_for_call(bf)
 		if expr_contains_poly(at) || expr_contains_poly(bt) {
 			continue
 		}
@@ -1157,8 +1173,8 @@ proc_symbols_compatible :: proc(ast_context: ^AstContext, actual, expected: Symb
 		return false
 	}
 	for i := 0; i < a_returns; i += 1 {
-		at := get_proc_return_type_from_index(a.return_types, i)
-		bt := get_proc_return_type_from_index(b.return_types, i)
+		at, _ := get_proc_return_type_from_index(a.return_types, i)
+		bt, _ := get_proc_return_type_from_index(b.return_types, i)
 		if expr_contains_poly(at) || expr_contains_poly(bt) {
 			continue
 		}
@@ -1525,7 +1541,7 @@ resolve_basic_directive :: proc(
 	bool,
 ) {
 	switch directive.name {
-	case "caller_location":
+	case "caller_location", "trigger_location":
 		ident := new_type(ast.Ident, directive.pos, directive.end, ast_context.allocator)
 		ident.name = "Source_Code_Location"
 		set_ast_package_set_scoped(ast_context, ast_context.document_package)
@@ -2098,7 +2114,7 @@ internal_resolve_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		out.type = .Type
 		out.pkg = get_package_from_node(v.node)
 		out.name = ast_context.field_name.name
-		out.uri = common.create_uri(v.pos.file, ast_context.allocator).uri
+		out.uri = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri
 		out.value = SymbolSliceValue {
 			expr = v.expr,
 		}
@@ -2252,7 +2268,7 @@ resolve_call_directive :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -
 			return resolve_type_expression(ast_context, call.args[1])
 		}
 	case "location":
-		return lookup("Source_Code_Location", indexer.runtime_package, call.pos.file)
+		return lookup("Source_Code_Location", indexer.runtime_package, tokenizer.file_path(call.pos.file))
 	case "hash", "load_hash":
 		ident := new_type(ast.Ident, call.pos, call.end, ast_context.allocator)
 		ident.name = "int"
@@ -2472,6 +2488,27 @@ resolve_soa_selector_field :: proc(
 	return {}, false
 }
 
+count_swizzle_components :: proc(field: string) -> (int, bool) {
+	if len(field) == 0 {
+		return 0, false
+	}
+	for c in field {
+		if c != 'x' && c != 'y' && c != 'z' && c != 'w' &&
+		   c != 'r' && c != 'g' && c != 'b' && c != 'a' {
+			return 0, false
+		}
+	}
+	return len(field), true
+}
+
+resolve_fixed_array_definition_target :: proc(ast_context: ^AstContext, symbol: Symbol) -> Symbol {
+	// `symbol` comes from resolving a variable/parameter expression, so strip `.Local`
+	// before unwrapping package-level type aliases.
+	type_symbol := symbol
+	type_symbol.flags -= {.Local}
+	return skip_definition_aliases(ast_context, type_symbol, type_symbol.name)
+}
+
 resolve_selector_expression :: proc(ast_context: ^AstContext, node: ^ast.Selector_Expr) -> (Symbol, bool) {
 
 	spall.trace(#procedure)
@@ -2489,16 +2526,8 @@ resolve_selector_expression :: proc(ast_context: ^AstContext, node: ^ast.Selecto
 			if .Soa in selector.flags {
 				return {}, false
 			}
-			components_count := 0
-			for c in node.field.name {
-				if c == 'x' || c == 'y' || c == 'z' || c == 'w' || c == 'r' || c == 'g' || c == 'b' || c == 'a' {
-					components_count += 1
-				} else {
-					return {}, false
-				}
-			}
-
-			if components_count == 0 {
+			components_count, ok := count_swizzle_components(node.field.name)
+			if !ok {
 				return {}, false
 			}
 
@@ -2565,7 +2594,7 @@ resolve_selector_expression :: proc(ast_context: ^AstContext, node: ^ast.Selecto
 			try_build_package(ast_context.current_package)
 
 			if node.field != nil {
-				field_symbol, ok := lookup(node.field.name, selector.pkg, node.pos.file)
+				field_symbol, ok := lookup(node.field.name, selector.pkg, tokenizer.file_path(node.pos.file))
 				if ok {
 					if pkg_alias_symbol, ok := resolve_field_through_package_alias(
 						ast_context,
@@ -2689,9 +2718,9 @@ resolve_field_access_through_imported_alias :: proc(
 	Symbol,
 	bool,
 ) {
-	if imp, ok := lookup_document_import(ast_context, ident.pos.file, ident.name); ok && node.field != nil {
+	if imp, ok := lookup_document_import(ast_context, tokenizer.file_path(ident.pos.file), ident.name); ok && node.field != nil {
 		try_build_package(imp.name)
-		if symbol, ok := lookup(node.field.name, imp.name, node.pos.file); ok {
+		if symbol, ok := lookup(node.field.name, imp.name, tokenizer.file_path(node.pos.file)); ok {
 			return resolve_symbol_return(ast_context, symbol)
 		}
 	}
@@ -2701,7 +2730,7 @@ resolve_field_access_through_imported_alias :: proc(
 		if _, ok2 := pkg_symbol.value.(SymbolPackageValue); ok2 {
 			try_build_package(ast_context.current_package)
 			if node.field != nil {
-				symbol, ok := lookup(node.field.name, pkg_symbol.pkg, node.pos.file)
+				symbol, ok := lookup(node.field.name, pkg_symbol.pkg, tokenizer.file_path(node.pos.file))
 				if ok {
 					return resolve_symbol_return(ast_context, symbol)
 				}
@@ -2792,7 +2821,7 @@ internal_resolve_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ide
 					name = ident.name,
 					pkg = ast_context.current_package,
 					value = SymbolBasicValue{ident = ident},
-					uri = common.create_uri(ident.pos.file, ast_context.allocator).uri,
+					uri = common.create_uri(tokenizer.file_path(ident.pos.file), ast_context.allocator).uri,
 				},
 				true
 		}
@@ -2802,12 +2831,12 @@ internal_resolve_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ide
 		return resolve_local_identifier(ast_context, node, &local)
 	}
 
-	fullpath := node.pos.file
+	fullpath := tokenizer.file_path(node.pos.file)
 	if ast_context.use_usings && fullpath == ast_context.fullpath {
 		for u in ast_context.usings {
 			for imp in ast_context.imports {
 				if strings.compare(imp.name, u.pkg_name) == 0 {
-					if symbol, ok := lookup(node.name, imp.name, node.pos.file); ok {
+					if symbol, ok := lookup(node.name, imp.name, tokenizer.file_path(node.pos.file)); ok {
 						return resolve_symbol_return(ast_context, symbol)
 					}
 				}
@@ -2861,24 +2890,24 @@ internal_resolve_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ide
 	is_runtime := strings.contains(ast_context.current_package, "base/runtime")
 
 	if is_runtime {
-		if symbol, ok := lookup(node.name, "$builtin", node.pos.file); ok {
+		if symbol, ok := lookup(node.name, "$builtin", tokenizer.file_path(node.pos.file)); ok {
 			return resolve_symbol_return(ast_context, symbol)
 		}
 	}
 
 	//last option is to check the index
-	if symbol, ok := lookup(node.name, ast_context.current_package, node.pos.file); ok {
+	if symbol, ok := lookup(node.name, ast_context.current_package, tokenizer.file_path(node.pos.file)); ok {
 		return resolve_symbol_return(ast_context, symbol)
 	}
 
 	if !is_runtime {
-		if symbol, ok := lookup(node.name, "$builtin", node.pos.file); ok {
+		if symbol, ok := lookup(node.name, "$builtin", tokenizer.file_path(node.pos.file)); ok {
 			return resolve_symbol_return(ast_context, symbol)
 		}
 	}
 
 	for built in indexer.builtin_packages {
-		if symbol, ok := lookup(node.name, built, node.pos.file); ok {
+		if symbol, ok := lookup(node.name, built, tokenizer.file_path(node.pos.file)); ok {
 			return resolve_symbol_return(ast_context, symbol)
 		}
 	}
@@ -3533,6 +3562,17 @@ resolve_implicit_selector :: proc(
 		}
 	}
 
+	if position_context.function != nil &&
+	   position_context.function.type != nil &&
+	   position_context.function.type.params != nil &&
+	   position_in_node(position_context.function.type.params, position_context.position) {
+		if index, ok := find_position_in_field_list(position_context, position_context.function.type.params); ok {
+			if type, ok := get_field_list_type_at_index(position_context.function.type.params.list, index); ok {
+				return resolve_type_expression(ast_context, type)
+			}
+		}
+	}
+
 	if position_context.struct_type != nil {
 		st := position_context.struct_type
 		if position_in_node(st, position_context.position) {
@@ -3859,19 +3899,19 @@ resolve_location_identifier :: proc(ast_context: ^AstContext, node: ast.Ident) -
 
 	if local, ok := get_local(ast_context^, node); ok {
 		symbol.range = common.get_token_range(local.lhs, ast_context.file.src)
-		uri := common.create_uri(local.lhs.pos.file, ast_context.allocator)
+		uri := common.create_uri(tokenizer.file_path(local.lhs.pos.file), ast_context.allocator)
 		symbol.pkg = ast_context.document_package
 		symbol.uri = uri.uri
 		symbol.flags |= {.Local}
 		return symbol, true
 	}
 
-	fullpath := node.pos.file
+	fullpath := tokenizer.file_path(node.pos.file)
 	if ast_context.use_usings && fullpath == ast_context.fullpath {
 		usings := get_using_packages(ast_context)
 
 		for pkg in usings {
-			if symbol, ok := lookup(node.name, pkg, node.pos.file); ok {
+			if symbol, ok := lookup(node.name, pkg, tokenizer.file_path(node.pos.file)); ok {
 				return symbol, ok
 			}
 		}
@@ -3879,9 +3919,8 @@ resolve_location_identifier :: proc(ast_context: ^AstContext, node: ast.Ident) -
 
 	if global, ok := ast_context.globals[node.name]; ok {
 		symbol.range = common.get_token_range(global.name_expr, ast_context.file.src)
-		uri := common.create_uri(global.expr.pos.file, ast_context.allocator)
 		symbol.pkg = ast_context.document_package
-		symbol.uri = uri.uri
+		symbol.uri = ast_context.uri
 		return symbol, true
 	}
 
@@ -3898,12 +3937,17 @@ resolve_location_identifier :: proc(ast_context: ^AstContext, node: ast.Ident) -
 		return symbol, true
 	}
 
-	pkg := get_package_from_node(node)
-	if symbol, ok := lookup(node.name, pkg, node.pos.file); ok {
+	if symbol, ok := lookup(node.name, ast_context.current_package, tokenizer.file_path(node.pos.file)); ok {
 		return symbol, ok
 	}
 
-	if symbol, ok := lookup(node.name, "$builtin", node.pos.file); ok {
+	if pkg := get_package_from_node(node); pkg != ast_context.current_package && pkg != "." && pkg != "" {
+		if symbol, ok := lookup(node.name, pkg, tokenizer.file_path(node.pos.file)); ok {
+			return symbol, ok
+		}
+	}
+
+	if symbol, ok := lookup(node.name, "$builtin", tokenizer.file_path(node.pos.file)); ok {
 		return symbol, ok
 	}
 
@@ -4182,7 +4226,7 @@ resolve_symbol_selector :: proc(
 		for name, i in v.names {
 			if strings.compare(name, field) == 0 {
 				if v.from_usings[i] != -1 || symbol_struct_value_has_objc_ivar(v, i) {
-					symbol.uri = common.create_uri(v.types[i].pos.file, context.temp_allocator).uri
+					symbol.uri = common.create_uri(tokenizer.file_path(v.types[i].pos.file), context.temp_allocator).uri
 				}
 				symbol.range = v.ranges[i]
 				symbol.type = .Field
@@ -4224,7 +4268,13 @@ resolve_symbol_selector :: proc(
 		}
 		return resolve_soa_selector_field(ast_context, symbol, v.expr, nil, field)
 	case SymbolFixedArrayValue:
-		return resolve_soa_selector_field(ast_context, symbol, v.expr, v.len, field)
+		if resolved, ok := resolve_soa_selector_field(ast_context, symbol, v.expr, v.len, field); ok {
+			return resolved, true
+		}
+		if _, ok := count_swizzle_components(field); ok && symbol.range != {} {
+			return resolve_fixed_array_definition_target(ast_context, symbol), true
+		}
+		return {}, false
 	case SymbolMapValue:
 		if field == "allocator" {
 			return resolve_container_allocator_location(ast_context, "Raw_Map")
@@ -4494,7 +4544,7 @@ make_int_basic_value :: proc(
 }
 
 get_package_from_node :: proc(node: ast.Node) -> string {
-	return get_package_from_filepath(node.pos.file)
+	return get_package_from_filepath(tokenizer.file_path(node.pos.file))
 }
 
 get_package_from_filepath :: proc(file_path: string) -> string {
@@ -4581,7 +4631,7 @@ make_symbol_procedure_from_ast :: proc(
 		type  = .Function if !type else .Type_Function,
 		pkg   = pkg,
 		name  = name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	return_types := make([dynamic]^ast.Field, ast_context.allocator)
@@ -4635,7 +4685,7 @@ make_symbol_array_from_ast :: proc(ast_context: ^AstContext, v: ast.Array_Type, 
 		type  = .Type,
 		pkg   = get_package_from_node(v.node),
 		name  = name.name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	if v.len != nil {
@@ -4669,7 +4719,7 @@ make_symbol_dynamic_array_from_ast :: proc(
 		type  = .Type,
 		pkg   = get_package_from_node(v.node),
 		name  = name.name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	symbol.value = SymbolDynamicArrayValue {
@@ -4694,7 +4744,7 @@ make_symbol_fixed_cap_dynamic_array_from_ast :: proc(
 		type  = .Type,
 		pkg   = get_package_from_node(v.node),
 		name  = name.name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	symbol.value = SymbolDynamicArrayValue {
@@ -4716,7 +4766,7 @@ make_symbol_matrix_from_ast :: proc(ast_context: ^AstContext, v: ast.Matrix_Type
 		type  = .Type,
 		pkg   = get_package_from_node(v.node),
 		name  = name.name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	symbol.value = SymbolMatrixValue {
@@ -4739,7 +4789,7 @@ make_symbol_multi_pointer_from_ast :: proc(
 		type  = .Type,
 		pkg   = get_package_from_node(v.node),
 		name  = name.name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	symbol.value = SymbolMultiPointerValue {
@@ -4755,7 +4805,7 @@ make_symbol_map_from_ast :: proc(ast_context: ^AstContext, v: ast.Map_Type, name
 		type  = .Type,
 		pkg   = get_package_from_node(v.node),
 		name  = name.name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	symbol.value = SymbolMapValue {
@@ -4819,7 +4869,7 @@ make_symbol_union_from_ast :: proc(
 		type  = .Union,
 		pkg   = get_package_from_node(v.node),
 		name  = name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	if inlined {
@@ -4863,11 +4913,11 @@ make_symbol_enum_from_ast :: proc(
 	inlined := false,
 ) -> Symbol {
 	symbol := Symbol {
-		range = common.get_token_range(v, ast_context.file.src),
+		range = get_node_range_for_ast_context(ast_context, v),
 		type  = .Enum,
 		name  = name,
 		pkg   = get_package_from_node(v.node),
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	if inlined {
@@ -4881,7 +4931,7 @@ make_symbol_enum_from_ast :: proc(
 	values := make([dynamic]^ast.Expr, ast_context.allocator)
 
 	for n in v.fields {
-		name, range, value := get_enum_field_name_range_value(n, ast_context.file.src)
+		name, range, value := get_enum_field_name_range_value_with_context(ast_context, n)
 		append(&names, name)
 		append(&ranges, range)
 		append(&values, value)
@@ -4900,6 +4950,23 @@ make_symbol_enum_from_ast :: proc(
 	}
 
 	return symbol
+}
+
+get_enum_field_name_range_value_with_context :: proc(ast_context: ^AstContext, n: ^ast.Expr) -> (string, common.Range, ^ast.Expr) {
+	if ident, ok := n.derived.(^ast.Ident); ok {
+		return ident.name, get_node_range_for_ast_context(ast_context, ident), nil
+	}
+	if field, ok := n.derived.(^ast.Field_Value); ok {
+		if ident, ok := field.field.derived.(^ast.Ident); ok {
+			return ident.name, get_node_range_for_ast_context(ast_context, ident), field.value
+		}
+		if binary, ok := field.field.derived.(^ast.Binary_Expr); ok {
+			if ident, ok := binary.left.derived.(^ast.Ident); ok {
+				return ident.name, get_node_range_for_ast_context(ast_context, binary), binary.right
+			}
+		}
+	}
+	return "", {}, nil
 }
 
 get_enum_field_name_range_value :: proc(n: ^ast.Expr, document_text: string) -> (string, common.Range, ^ast.Expr) {
@@ -4941,7 +5008,7 @@ make_symbol_bitset_from_ast :: proc(
 		type  = .Enum,
 		name  = ident.name,
 		pkg   = get_package_from_node(v.node),
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	if inlined {
@@ -4970,7 +5037,7 @@ make_symbol_struct_from_ast :: proc(
 		type  = .Struct,
 		pkg   = get_package_from_node(v.node),
 		name  = name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	if inlined {
@@ -4995,7 +5062,7 @@ make_symbol_bit_field_from_ast :: proc(
 		type  = .Struct,
 		pkg   = get_package_from_node(v.node),
 		name  = name,
-		uri   = common.create_uri(v.pos.file, ast_context.allocator).uri,
+		uri   = common.create_uri(tokenizer.file_path(v.pos.file), ast_context.allocator).uri,
 	}
 
 	if inlined {
@@ -5035,7 +5102,9 @@ make_symbol_bit_field_from_ast :: proc(
 }
 
 get_globals :: proc(file: ast.File, ast_context: ^AstContext) {
-	exprs := collect_globals(file)
+	// An open file can be inspected even when its #+when tag excludes it from
+	// workspace indexing under the current profile.
+	exprs := collect_globals(file, include_conditional_file = true)
 
 	for expr in exprs {
 		ast_context.globals[expr.name] = expr
@@ -5215,7 +5284,7 @@ position_in_proc_decl :: proc(position_context: ^DocumentPositionContext) -> boo
 }
 
 is_lhs_comp_lit :: proc(position_context: ^DocumentPositionContext) -> bool {
-	if position_context.position <= position_context.comp_lit.open.offset {
+	if position_context.position <= int(position_context.comp_lit.open.offset) {
 		return false
 	}
 

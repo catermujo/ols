@@ -2868,6 +2868,23 @@ ast_hover_proc_no_type_assert_directive :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_proc_assertion_directives :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		f{*}oo :: proc() #type_assert #downcast_assert {}
+	`,
+	}
+	test.expect_hover(t, &source, "test.foo :: proc() #type_assert #downcast_assert")
+
+	source = test.Source {
+		main = `package test
+		b{*}ar :: proc() #no_type_assert #no_downcast_assert {}
+	`,
+	}
+	test.expect_hover(t, &source, "test.bar :: proc() #no_type_assert #no_downcast_assert")
+}
+
+@(test)
 ast_hover_proc_attributes :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
@@ -6358,6 +6375,16 @@ ast_hover_directives_config_info :: proc(t: ^testing.T) {
 		`,
 	}
 	test.expect_hover(t, &source, "#config(<identifier>, default)\n\nChecks if an identifier is defined through the command line, or gives a default value instead.\n\nValues can be set with the `-define:NAME=VALUE` command line flag.")
+}
+
+@(test)
+ast_hover_directives_trigger_location :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		#assert(true, #trigger_{*}location)
+		`,
+	}
+	test.expect_hover(t, &source, "#trigger_location\n\nUse `#trigger_location` as the optional location argument to `#assert` or `#panic`. If the check fails, the compiler reports the use or import that triggered it. If there is no trigger, it reports the call site.")
 }
 
 @(test)

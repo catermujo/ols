@@ -64,7 +64,7 @@ get_completion_list :: proc(
 		// Check only when the import fullpath length is > 1, to allow
 		// completion of modules when the initial '"' quote is entered.
 		if len(position_context.import_stmt.fullpath) > 1 &&
-		   position_context.position == position_context.import_stmt.end.offset &&
+		   position_context.position == int(position_context.import_stmt.end.offset) &&
 		   completion_context.triggerCharacter == "\"" {
 			// The completion was called for an import statement where the
 			// cursor is on the ending quote, so abort early to prevent
@@ -114,7 +114,9 @@ get_completion_list :: proc(
 		}
 	}
 
-	if position_context.tag != nil {
+	// The parser reads a partly typed unknown directive such as `#trig` as a Basic_Directive, not a Tag_Expr.
+	if position_context.tag != nil ||
+	   (position_context.directive != nil && position_in_node(position_context.directive, position_context.position)) {
 		completion_type = .Directive
 	}
 
@@ -849,7 +851,7 @@ is_in_attribute :: proc(position_context: ^DocumentPositionContext) -> bool {
 
 position_in_comment :: proc(file: ast.File, position: common.AbsolutePosition) -> bool {
 	for group in file.comments {
-		if group.pos.offset <= position && position <= group.end.offset {
+		if int(group.pos.offset) <= position && position <= int(group.end.offset) {
 			return true
 		}
 	}
@@ -2098,7 +2100,7 @@ get_identifier_completion :: proc(
 
 			ast_context.current_package = ast_context.document_package
 
-			ident := new_type(ast.Ident, {offset = local_offset}, {offset = local_offset}, context.temp_allocator)
+			ident := new_type(ast.Ident, {offset = i32(local_offset)}, {offset = i32(local_offset)}, context.temp_allocator)
 			ident.name = k
 
 			if symbol, ok := resolve_type_identifier(ast_context, ident^); ok {
@@ -2202,7 +2204,7 @@ get_package_completion :: proc(
 			absolute_path = config.collections[c]
 		}
 	} else {
-		import_file_dir := filepath.dir(position_context.import_stmt.pos.file)
+		import_file_dir := filepath.dir(tokenizer.file_path(position_context.import_stmt.pos.file))
 		import_dir := filepath.dir(without_quotes)
 		absolute_path, _ = filepath.join(elems = {import_file_dir, import_dir}, allocator = context.temp_allocator)
 	}
@@ -2385,7 +2387,7 @@ get_import_insert_line :: proc(ast_context: ^AstContext) -> int {
 	if len(ast_context.file.imports) > 0 {
 		first_import_line := max(int)
 		for import_decl in ast_context.file.imports {
-			first_import_line = min(first_import_line, import_decl.pos.line)
+			first_import_line = min(first_import_line, int(import_decl.pos.line))
 		}
 
 		//the zero indexed line of the first import
@@ -2393,7 +2395,7 @@ get_import_insert_line :: proc(ast_context: ^AstContext) -> int {
 	}
 	//directly below the package declaration, the one indexed line number of the
 	//package declaration is the zero indexed line number of the line below it
-	return ast_context.file.pkg_decl.end.line
+	return int(ast_context.file.pkg_decl.end.line)
 }
 
 get_core_insert_package_if_non_existent :: proc(ast_context: ^AstContext, pkg: string) -> (TextEdit, bool) {
@@ -2433,7 +2435,7 @@ get_selector_completion_ranges :: proc(position_context: ^DocumentPositionContex
 		return {}, false
 	}
 
-	selector_end := position_context.selector.end.offset
+	selector_end := int(position_context.selector.end.offset)
 
 	// The cursor has to be behind the selector, otherwise the completion is
 	// not for the selector.
@@ -2481,15 +2483,15 @@ get_selector_completion_ranges :: proc(position_context: ^DocumentPositionContex
 find_most_bottom_line_number :: proc(ast_context: ^AstContext) -> int {
 	most_bottom_line := 0
 	for decl in ast_context.file.decls {
-		most_bottom_line = max(decl.end.line, most_bottom_line)
+		most_bottom_line = max(int(decl.end.line), most_bottom_line)
 	}
 
 	for comment_node in ast_context.file.comments {
-		most_bottom_line = max(comment_node.end.line, most_bottom_line)
+		most_bottom_line = max(int(comment_node.end.line), most_bottom_line)
 	}
 
 	for import_node in ast_context.file.imports {
-		most_bottom_line = max(import_node.end.line, most_bottom_line)
+		most_bottom_line = max(int(import_node.end.line), most_bottom_line)
 	}
 
 	return most_bottom_line
@@ -2517,7 +2519,7 @@ get_import_to_bottom_edit :: proc(ast_context: ^AstContext, collection, pkg: str
 	most_bottom_line -= 1 //go to zero based indexing
 
 	//the package declaration is always there, so this is always a line of the file
-	insert_line := max(most_bottom_line, ast_context.file.pkg_decl.end.line - 1)
+	insert_line := max(most_bottom_line, int(ast_context.file.pkg_decl.end.line - 1))
 
 	insert_col := 0
 	if col, ok := common.get_last_column(insert_line, transmute([]u8)ast_context.file.src); ok {
