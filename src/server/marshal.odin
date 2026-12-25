@@ -239,7 +239,12 @@ marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err: 
 		return .Unsupported_Type
 
 	case ^runtime.Type_Info_Pointer:
-		return .Unsupported_Type
+		ptr := (^rawptr)(v.data)^
+		if ptr == nil {
+			io.write_string(w, "null") or_return
+		} else {
+			marshal_to_writer(w, any{ptr, info.elem.id}, opt) or_return
+		}
 
 	case ^runtime.Type_Info_Multi_Pointer:
 		return .Unsupported_Type
@@ -353,6 +358,7 @@ marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err: 
 	case ^runtime.Type_Info_Struct:
 		opt_write_start(w, opt, '{') or_return
 
+		emitted := 0
 		for name, i in info.names[0:info.field_count] {
 			id := info.types[i].id
 			data := rawptr(uintptr(v.data) + info.offsets[i])
@@ -361,12 +367,13 @@ marshal_to_writer :: proc(w: io.Writer, v: any, opt: ^Marshal_Options) -> (err: 
 				ti := runtime.type_info_base(type_info_of(id))
 				a := any{data, ti.id}
 
-				if reflect.is_union(ti) && reflect.is_nil(a) && name != "result" {
+				if (reflect.is_union(ti) || reflect.is_pointer(ti)) && reflect.is_nil(a) && name != "result" {
 					continue
 				}
 			}
 
-			opt_write_iteration(w, opt, i) or_return
+			opt_write_iteration(w, opt, emitted) or_return
+			emitted += 1
 			if json_name := string(reflect.struct_tag_get(auto_cast info.tags[i], "json")); json_name != "" {
 				opt_write_key(w, opt, json_name) or_return
 			} else {

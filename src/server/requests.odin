@@ -68,6 +68,108 @@ deletings: [dynamic]Request
 request_sequence:                int
 latest_document_change_sequence: int
 active_request_sequence:         int
+active_request_id:               RequestId
+active_request_has_id:           bool
+active_request_cancelled:        bool // atomic
+
+request_is_cancelled :: proc() -> bool {
+	return intrinsics.atomic_load(&active_request_cancelled)
+}
+
+@(private = "file")
+delete_request_id :: proc(id: RequestId) {
+	if s, ok := id.(string); ok {
+		delete(s)
+	}
+}
+
+parse_cancel_request_id :: proc(root: json.Object, allocator := context.allocator) -> (RequestId, bool) {
+	params_val, has_params := root["params"]
+	if !has_params {
+		return nil, false
+	}
+	params_obj, is_obj := params_val.(json.Object)
+	if !is_obj {
+		return nil, false
+	}
+	id_val, has_id := params_obj["id"]
+	if !has_id {
+		return nil, false
+	}
+	#partial switch v in id_val {
+	case json.Integer:
+		return i64(v), true
+	case json.String:
+		return strings.clone(v, allocator), true
+	}
+	return nil, false
+}
+
+// Caller holds requests_mutex. Takes ownership of any allocated string in cancel_id.
+cancel_request_by_id_locked :: proc(cancel_id: RequestId) -> bool {
+	if active_request_has_id && active_request_id == cancel_id {
+		intrinsics.atomic_store(&active_request_cancelled, true)
+		delete_request_id(cancel_id)
+		return true
+	}
+	append(&deletings, Request{id = cancel_id})
+	return false
+}
+
+is_cancellable_doc_request :: proc(method: string) -> bool {
+	switch method {
+	case "textDocument/semanticTokens/full",
+	     "textDocument/semanticTokens/range",
+	     "textDocument/inlayHint",
+	     "textDocument/documentSymbol",
+	     "textDocument/completion",
+	     "textDocument/hover",
+	     "textDocument/foldingRange":
+		return true
+	}
+	return false
+}
+
+request_method_and_uri :: proc(value: json.Value) -> (method: string, uri: string, ok: bool) {
+	root, is_root_obj := value.(json.Object)
+	if !is_root_obj {
+		return "", "", false
+	}
+	m, has_m := root["method"].(json.String)
+	if !has_m {
+		return "", "", false
+	}
+	params_obj, has_params := root["params"].(json.Object)
+	if !has_params {
+		return m, "", false
+	}
+	td_obj, has_td := params_obj["textDocument"].(json.Object)
+	if !has_td {
+		return m, "", false
+	}
+	u, has_u := td_obj["uri"].(json.String)
+	if !has_u {
+		return m, "", false
+	}
+	return m, u, true
+}
+
+request_is_superseded :: proc(queued: []Request, index: int) -> bool {
+	method, uri, ok := request_method_and_uri(queued[index].value)
+	if !ok || !is_cancellable_doc_request(method) {
+		return false
+	}
+	for j := index + 1; j < len(queued); j += 1 {
+		later_method, later_uri, later_ok := request_method_and_uri(queued[j].value)
+		if !later_ok || later_uri != uri {
+			continue
+		}
+		if later_method == "textDocument/didChange" || later_method == method {
+			return true
+		}
+	}
+	return false
+}
 
 thread_request_main :: proc(data: rawptr) {
 	spall.thread("request")
@@ -126,7 +228,9 @@ thread_request_main :: proc(data: rawptr) {
 		spall.trace("request", fmt.tprint(method, id))
 
 		if method == "$/cancelRequest" {
-			append(&deletings, Request{id = id})
+			if cancel_id, has_cancel_id := parse_cancel_request_id(root); has_cancel_id {
+				cancel_request_by_id_locked(cancel_id)
+			}
 			json.destroy_value(root)
 		} else {
 			request_sequence += 1
@@ -269,6 +373,11 @@ call_map: map[string]proc(_: json.Value, _: RequestId, _: ^common.Config, _: ^Wr
 	"textDocument/references"           = request_references,
 	"textDocument/documentHighlight"    = request_highlights,
 	"textDocument/codeAction"           = request_code_action,
+	"textDocument/foldingRange"         = request_folding_range,
+	"textDocument/selectionRange"       = request_selection_range,
+	"textDocument/prepareCallHierarchy" = request_prepare_call_hierarchy,
+	"callHierarchy/incomingCalls"       = request_call_hierarchy_incoming_calls,
+	"callHierarchy/outgoingCalls"       = request_call_hierarchy_outgoing_calls,
 	"window/progress"                   = request_noop,
 	"workspace/symbol"                  = request_workspace_symbols,
 	"workspace/didChangeConfiguration"  = notification_workspace_did_change_configuration,
@@ -286,8 +395,12 @@ notification_map: map[string]struct{} = {
 }
 
 consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
+	flush_pending_package_aliases()
+
 	temp_requests := make([dynamic]Request, 0, context.allocator)
 	defer delete(temp_requests)
+
+	cancelled_requests := make([dynamic]Request, 0, context.temp_allocator)
 
 	if sync.atomic_exchange(&semantics_store.refresh, false) && config.enable_compiler_semantics {
 		semantics_refresh(config, writer)
@@ -298,15 +411,16 @@ consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
 	for d in deletings {
 		delete_index := -1
 		for request, i in requests {
-			if request.id == d.id {
-				delete_index := i
+			if request.id != nil && request.id == d.id {
+				delete_index = i
 				break
 			}
 		}
 		if delete_index != -1 {
-			cancel(requests[delete_index].value, requests[delete_index].id, writer, config)
+			append(&cancelled_requests, requests[delete_index])
 			ordered_remove(&requests, delete_index)
 		}
+		delete_request_id(d.id)
 	}
 	clear(&deletings)
 
@@ -316,12 +430,50 @@ consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
 
 	sync.mutex_unlock(&requests_mutex)
 
+	for cancelled in cancelled_requests {
+		cancel(cancelled.value, cancelled.id, writer, config)
+	}
+
 	request_index := 0
 
 	for ; request_index < len(temp_requests); request_index += 1 {
 		request := temp_requests[request_index]
-		active_request_sequence = request.sequence
+
+		cancelled_before_start := false
+		sync.mutex_lock(&requests_mutex)
+		for i := 0; i < len(deletings); i += 1 {
+			if request.id != nil && deletings[i].id == request.id {
+				cancelled_before_start = true
+				delete_request_id(deletings[i].id)
+				ordered_remove(&deletings, i)
+				break
+			}
+		}
+		if !cancelled_before_start && !request_is_superseded(temp_requests[:], request_index) {
+			intrinsics.atomic_store(&active_request_sequence, request.sequence)
+			active_request_id = request.id
+			active_request_has_id = request.id != nil
+			intrinsics.atomic_store(&active_request_cancelled, false)
+		} else {
+			cancelled_before_start = true
+		}
+		sync.mutex_unlock(&requests_mutex)
+
+		if cancelled_before_start {
+			cancel(request.value, request.id, writer, config)
+			clear_index_cache()
+			free_all(context.temp_allocator)
+			continue
+		}
+
 		call(request.value, request.id, writer, config)
+
+		sync.mutex_lock(&requests_mutex)
+		active_request_has_id = false
+		active_request_id = nil
+		intrinsics.atomic_store(&active_request_cancelled, false)
+		sync.mutex_unlock(&requests_mutex)
+
 		clear_index_cache()
 		free_all(context.temp_allocator)
 	}
@@ -346,16 +498,26 @@ consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
 }
 
 semantic_tokens_request_is_stale :: proc() -> bool {
-	return intrinsics.atomic_load(&latest_document_change_sequence) > active_request_sequence
+	return intrinsics.atomic_load(&latest_document_change_sequence) > intrinsics.atomic_load(&active_request_sequence)
+}
+
+semantic_tokens_request_cancelled :: proc() -> bool {
+	return semantic_tokens_request_is_stale() || request_is_cancelled()
 }
 
 
 cancel :: proc(value: json.Value, id: RequestId, writer: ^Writer, config: ^common.Config) {
-	response := make_response_message(id = id, params = ResponseParams{})
+	if id != nil && writer != nil {
+		response := make_response_message_error(
+			id = id,
+			error = ResponseError{code = .RequestCancelled, message = "Request cancelled"},
+		)
+		send_error(response, writer)
+	}
 
-	json.destroy_value(value)
-
-	send_response(response, writer)
+	if value != nil {
+		json.destroy_value(value)
+	}
 }
 
 call :: proc(value: json.Value, id: RequestId, writer: ^Writer, config: ^common.Config) {
@@ -388,7 +550,8 @@ call :: proc(value: json.Value, id: RequestId, writer: ^Writer, config: ^common.
 		err := fn(params, id, config, writer)
 		// nil id == notification - do not respond
 		if err != .None && id != nil {
-			response := make_response_message_error(id = id, error = ResponseError{code = err, message = ""})
+			msg := "Request cancelled" if err == .RequestCancelled else ""
+			response := make_response_message_error(id = id, error = ResponseError{code = err, message = msg})
 			send_error(response, writer)
 		}
 	}
@@ -951,6 +1114,9 @@ request_initialize :: proc(
 				documentFormattingProvider = config.enable_format,
 				documentLinkProvider = {resolveProvider = false},
 				codeActionProvider = {resolveProvider = false, codeActionKinds = {"refactor.rewrite", "source.organizeImports"}},
+				foldingRangeProvider = true,
+				selectionRangeProvider = true,
+				callHierarchyProvider = true,
 			},
 		},
 		id = id,
@@ -973,7 +1139,9 @@ request_initialize :: proc(
 		try_build_package(pkg)
 	}
 
-	find_all_package_aliases(config)
+	if len(config.workspace_folders) == 0 {
+		find_all_package_aliases(config)
+	}
 
 	// Finish synchronous setup before announcing that the server is ready.
 	send_response(response, writer)
@@ -1045,6 +1213,9 @@ request_initialized :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
+	if len(config.workspace_folders) > 0 {
+		workspace_index_start_background(config, writer)
+	}
 	if config.enable_checker_workspace_diagnostics {
 		queue_check_request(.Workspace, {}, config)
 	}
@@ -1173,6 +1344,10 @@ request_completion :: proc(
 
 	list: CompletionList
 	list, ok = get_completion_list(document, completition_params.position, completition_params.context_, config)
+
+	if request_is_cancelled() {
+		return .RequestCancelled
+	}
 
 	if !ok {
 		return .InternalError
@@ -1499,12 +1674,15 @@ request_semantic_token_full :: proc(
 	tokens_params: SemanticTokensResponseParams
 
 	if config.enable_semantic_tokens {
-		symbols, completed := resolve_entire_file_cancellable(document, semantic_tokens_request_is_stale)
+		symbols, completed := resolve_entire_file_cancellable(document, semantic_tokens_request_cancelled)
 		if !completed {
 			return .RequestCancelled
 		}
 
 		tokens := get_semantic_tokens(document, range, symbols)
+		if request_is_cancelled() {
+			return .RequestCancelled
+		}
 		tokens_params = semantic_tokens_to_response_params(tokens)
 	}
 
@@ -1542,12 +1720,15 @@ request_semantic_token_range :: proc(
 	tokens_params: SemanticTokensResponseParams
 
 	if config.enable_semantic_tokens {
-		symbols, completed := resolve_entire_file_cancellable(document, semantic_tokens_request_is_stale)
+		symbols, completed := resolve_entire_file_cancellable(document, semantic_tokens_request_cancelled)
 		if !completed {
 			return .RequestCancelled
 		}
 
 		tokens := get_semantic_tokens(document, semantic_params.range, symbols)
+		if request_is_cancelled() {
+			return .RequestCancelled
+		}
 		tokens_params = semantic_tokens_to_response_params(tokens)
 	}
 
@@ -1647,9 +1828,11 @@ request_inlay_hint :: proc(
 	document := document_get(inlay_params.textDocument.uri)
 	if document == nil do return .InternalError
 
-	symbols := resolve_entire_file(document)
+	symbols, completed := resolve_entire_file_cancellable(document, request_is_cancelled)
+	if !completed do return .RequestCancelled
 
 	hints, hints_ok := get_inlay_hints(document, inlay_params.range, symbols, config)
+	if request_is_cancelled() do return .RequestCancelled
 	if !hints_ok do return .InternalError
 
 	response := make_response_message(params = hints, id = id)
@@ -1930,11 +2113,15 @@ notification_did_change_watched_files :: proc(
 
 		if change.type == cast(int)FileChangeType.Deleted {
 			remove_index_file(uri)
+			workspace_index_remove_file(uri.path)
+			when_const_cache_invalidate_dir(filepath.dir(uri.path))
 			package_aliases_changed = true
 		} else {
 			if data, err := os.read_entire_file(uri.path, context.temp_allocator); err == nil {
 				index_file(uri, cast(string)data)
 			}
+			workspace_index_update_file_from_disk(uri.path, config)
+			when_const_cache_invalidate_dir(filepath.dir(uri.path))
 			if change.type == cast(int)FileChangeType.Created {
 				package_aliases_changed = true
 			}
@@ -2019,6 +2206,166 @@ request_workspace_symbols :: proc(
 
 	send_response(response, writer)
 
+	return .None
+}
+
+request_folding_range :: proc(
+	params: json.Value,
+	id: RequestId,
+	config: ^common.Config,
+	writer: ^Writer,
+) -> common.Error {
+	if _, ok := params.(json.Object); !ok {
+		return .ParseError
+	}
+
+	folding_params: FoldingRangeParams
+	if unmarshal(params, folding_params, context.temp_allocator) != nil {
+		return .ParseError
+	}
+
+	document := document_get(folding_params.textDocument.uri)
+	if document == nil {
+		return .InternalError
+	}
+	defer document_release(document)
+
+	ranges, ok := get_folding_ranges(document, context.temp_allocator)
+	if request_is_cancelled() {
+		return .RequestCancelled
+	}
+	if !ok {
+		return .InternalError
+	}
+
+	response := make_response_message(params = ranges, id = id)
+	send_response(response, writer)
+	return .None
+}
+
+request_selection_range :: proc(
+	params: json.Value,
+	id: RequestId,
+	config: ^common.Config,
+	writer: ^Writer,
+) -> common.Error {
+	if _, ok := params.(json.Object); !ok {
+		return .ParseError
+	}
+
+	selection_params: SelectionRangeParams
+	if unmarshal(params, selection_params, context.temp_allocator) != nil {
+		return .ParseError
+	}
+
+	document := document_get(selection_params.textDocument.uri)
+	if document == nil {
+		return .InternalError
+	}
+	defer document_release(document)
+
+	ranges, ok := get_selection_ranges(document, selection_params.positions[:], context.temp_allocator)
+	if request_is_cancelled() {
+		return .RequestCancelled
+	}
+	if !ok {
+		return .InternalError
+	}
+
+	response := make_response_message(params = ranges, id = id)
+	send_response(response, writer)
+	return .None
+}
+
+request_prepare_call_hierarchy :: proc(
+	params: json.Value,
+	id: RequestId,
+	config: ^common.Config,
+	writer: ^Writer,
+) -> common.Error {
+	if _, ok := params.(json.Object); !ok {
+		return .ParseError
+	}
+
+	prepare_params: CallHierarchyPrepareParams
+	if unmarshal(params, prepare_params, context.temp_allocator) != nil {
+		return .ParseError
+	}
+
+	document := document_get(prepare_params.textDocument.uri)
+	if document == nil {
+		return .InternalError
+	}
+	defer document_release(document)
+
+	items, ok := prepare_call_hierarchy(document, prepare_params.position, config, context.temp_allocator)
+	if request_is_cancelled() {
+		return .RequestCancelled
+	}
+	if !ok {
+		response := make_response_message(params = nil, id = id)
+		send_response(response, writer)
+		return .None
+	}
+
+	response := make_response_message(params = items, id = id)
+	send_response(response, writer)
+	return .None
+}
+
+request_call_hierarchy_incoming_calls :: proc(
+	params: json.Value,
+	id: RequestId,
+	config: ^common.Config,
+	writer: ^Writer,
+) -> common.Error {
+	if _, ok := params.(json.Object); !ok {
+		return .ParseError
+	}
+
+	incoming_params: CallHierarchyIncomingCallsParams
+	if unmarshal(params, incoming_params, context.temp_allocator) != nil {
+		return .ParseError
+	}
+
+	calls, ok := get_call_hierarchy_incoming_calls(incoming_params.item, config, context.temp_allocator)
+	if request_is_cancelled() {
+		return .RequestCancelled
+	}
+	if !ok {
+		return .InternalError
+	}
+
+	response := make_response_message(params = calls, id = id)
+	send_response(response, writer)
+	return .None
+}
+
+request_call_hierarchy_outgoing_calls :: proc(
+	params: json.Value,
+	id: RequestId,
+	config: ^common.Config,
+	writer: ^Writer,
+) -> common.Error {
+	if _, ok := params.(json.Object); !ok {
+		return .ParseError
+	}
+
+	outgoing_params: CallHierarchyOutgoingCallsParams
+	if unmarshal(params, outgoing_params, context.temp_allocator) != nil {
+		return .ParseError
+	}
+
+	calls, ok := get_call_hierarchy_outgoing_calls(outgoing_params.item, config, context.temp_allocator)
+	if request_is_cancelled() {
+		return .RequestCancelled
+	}
+	if !ok {
+		return .InternalError
+	}
+
+	response := make_response_message(params = calls, id = id)
+	send_response(response, writer)
 	return .None
 }
 

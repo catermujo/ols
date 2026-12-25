@@ -33,6 +33,11 @@ ResponseParams :: union {
 	common.Range,
 	[]CodeAction,
 	[]DocumentHighlight,
+	[]FoldingRange,
+	[]SelectionRange,
+	[]CallHierarchyItem,
+	[]CallHierarchyIncomingCall,
+	[]CallHierarchyOutgoingCall,
 }
 
 RequestMessage :: struct {
@@ -154,6 +159,9 @@ ServerCapabilities :: struct {
 	workspaceSymbolProvider:    bool,
 	documentLinkProvider:       DocumentLinkOptions,
 	codeActionProvider:         CodeActionOptions,
+	foldingRangeProvider:       bool,
+	selectionRangeProvider:     bool,
+	callHierarchyProvider:      bool,
 }
 
 DidChangeWatchedFilesRegistrationOptions :: struct {
@@ -678,4 +686,58 @@ DocumentHighlightKind :: enum {
 	Text  = 1,
 	Read  = 2,
 	Write = 3,
+}
+
+FoldingRangeParams :: struct {
+	textDocument: TextDocumentIdentifier,
+}
+
+FoldingRange :: struct {
+	startLine:      int,
+	startCharacter: Maybe(int),
+	endLine:        int,
+	endCharacter:   Maybe(int),
+	kind:           Maybe(string),
+}
+
+SelectionRangeParams :: struct {
+	textDocument: TextDocumentIdentifier,
+	positions:    [dynamic]common.Position,
+}
+
+SelectionRange :: struct {
+	range:  common.Range,
+	parent: ^SelectionRange,
+}
+
+CallHierarchyPrepareParams :: struct {
+	textDocument: TextDocumentIdentifier,
+	position:     common.Position,
+}
+
+CallHierarchyItem :: struct {
+	name:           string,
+	kind:           SymbolKind,
+	detail:         Maybe(string),
+	uri:            string,
+	range:          common.Range,
+	selectionRange: common.Range,
+}
+
+CallHierarchyIncomingCallsParams :: struct {
+	item: CallHierarchyItem,
+}
+
+CallHierarchyIncomingCall :: struct {
+	from:       CallHierarchyItem,
+	fromRanges: []common.Range,
+}
+
+CallHierarchyOutgoingCallsParams :: struct {
+	item: CallHierarchyItem,
+}
+
+CallHierarchyOutgoingCall :: struct {
+	to:         CallHierarchyItem,
+	fromRanges: []common.Range,
 }

@@ -2548,7 +2548,13 @@ append_non_imported_packages :: proc(
 
 	i := len(items)
 	for collection, pkgs in build_cache.pkg_aliases {
+		if request_is_cancelled() {
+			return
+		}
 		for pkg in pkgs {
+			if request_is_cancelled() {
+				return
+			}
 			fullpath := path.join({config.collections[collection], pkg}, context.temp_allocator)
 			found := false
 

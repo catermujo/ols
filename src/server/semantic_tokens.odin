@@ -158,6 +158,9 @@ get_semantic_tokens :: proc(
 	margin := 20
 
 	for decl in document.ast.decls {
+		if request_is_cancelled() {
+			return nil
+		}
 		//Look for declarations that overlap with range
 		if range.start.line - margin <= int(decl.end.line) && int(decl.pos.line) <= int(range.end.line) + margin {
 			visit_node(decl, &builder)

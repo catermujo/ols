@@ -109,6 +109,18 @@ unmarshal :: proc(json_value: json.Value, v: any, allocator: mem.Allocator) -> j
 				delete(lower_name, allocator)
 				delete(lower_j, allocator)
 			}
+
+		case ^runtime.Type_Info_Union:
+			for variant_type, idx in variant.variants {
+				base_variant := runtime.type_info_base(variant_type)
+				if _, is_str := base_variant.variant.(^runtime.Type_Info_String); is_str {
+					set_union_tag(v.data, variant, idx + 1)
+					if ret := unmarshal(json_value, any{v.data, variant_type.id}, allocator); ret != nil {
+						return ret
+					}
+					break
+				}
+			}
 		}
 	case json.Integer:
 		#partial switch variant in type_info.variant {
@@ -129,6 +141,24 @@ unmarshal :: proc(json_value: json.Value, v: any, allocator: mem.Allocator) -> j
 			case 1:
 				tmp := i8(j)
 				mem.copy(v.data, &tmp, type_info.size)
+			case:
+				return .Unsupported_Type
+			}
+		case ^runtime.Type_Info_Enum:
+			base := runtime.type_info_base(variant.base)
+			switch base.size {
+			case 8:
+				tmp := i64(j)
+				mem.copy(v.data, &tmp, base.size)
+			case 4:
+				tmp := i32(j)
+				mem.copy(v.data, &tmp, base.size)
+			case 2:
+				tmp := i16(j)
+				mem.copy(v.data, &tmp, base.size)
+			case 1:
+				tmp := i8(j)
+				mem.copy(v.data, &tmp, base.size)
 			case:
 				return .Unsupported_Type
 			}
@@ -171,4 +201,23 @@ unmarshal :: proc(json_value: json.Value, v: any, allocator: mem.Allocator) -> j
 	}
 
 	return nil
+}
+
+@(private = "file")
+set_union_tag :: proc(data: rawptr, variant: ^runtime.Type_Info_Union, tag: int) {
+	tag_ptr := rawptr(uintptr(data) + variant.tag_offset)
+	switch variant.tag_type.size {
+	case 1:
+		t := u8(tag)
+		mem.copy(tag_ptr, &t, 1)
+	case 2:
+		t := u16(tag)
+		mem.copy(tag_ptr, &t, 2)
+	case 4:
+		t := u32(tag)
+		mem.copy(tag_ptr, &t, 4)
+	case 8:
+		t := u64(tag)
+		mem.copy(tag_ptr, &t, 8)
+	}
 }

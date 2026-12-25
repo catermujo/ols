@@ -79,6 +79,9 @@ run :: proc(reader: ^server.Reader, writer: ^server.Writer) {
 		server.consume_requests(&common.config, writer)
 	}
 
+	server.workspace_index_shutdown()
+	server.when_const_cache_clear()
+
 	for k, v in common.config.collections {
 		delete(k)
 		delete(v)

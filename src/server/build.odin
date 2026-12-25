@@ -451,6 +451,7 @@ free_index :: proc() {
 	delete_symbol_collection(indexer.index.collection)
 	memory_index_clear_cache(&indexer.index)
 	build_cache.pkg_aliases = {}
+	when_const_cache_clear()
 }
 
 log_error_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {

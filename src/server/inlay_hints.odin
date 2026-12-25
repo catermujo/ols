@@ -74,6 +74,9 @@ get_inlay_hints :: proc(
 	}
 
 	for decl in document.ast.decls {
+		if request_is_cancelled() {
+			return nil, false
+		}
 		ast.walk(&visitor, decl)
 	}
 

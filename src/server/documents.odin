@@ -191,9 +191,12 @@ document_open :: proc(uri_string: string, text: string, config: ^common.Config, 
 			return err
 		}
 		if document.ast.syntax_error_count == 0 {
-			if err := index_parsed_file(document.uri, document.ast, string(document.text[:document.used_text])); err != .None {
+			text_str := string(document.text[:document.used_text])
+			if err := index_parsed_file(document.uri, document.ast, text_str); err != .None {
 				return err
 			}
+			workspace_index_update_file_from_ast(document.fullpath, document.ast, text_str, config)
+			when_const_cache_invalidate_dir(filepath.dir(document.fullpath))
 		}
 	} else {
 		document_storage.next_session += 1
@@ -214,9 +217,12 @@ document_open :: proc(uri_string: string, text: string, config: ^common.Config, 
 			return err
 		}
 		if document.ast.syntax_error_count == 0 {
-			if err := index_parsed_file(document.uri, document.ast, string(document.text[:document.used_text])); err != .None {
+			text_str := string(document.text[:document.used_text])
+			if err := index_parsed_file(document.uri, document.ast, text_str); err != .None {
 				return err
 			}
+			workspace_index_update_file_from_ast(document.fullpath, document.ast, text_str, config)
+			when_const_cache_invalidate_dir(filepath.dir(document.fullpath))
 		}
 
 		document_storage.documents[strings.clone(uri.path)] = document
@@ -340,7 +346,10 @@ document_apply_changes :: proc(
 
 	err := document_refresh(document, config, writer)
 	if err == .None && document.ast.syntax_error_count == 0 {
-		err = index_parsed_file(document.uri, document.ast, string(document.text[:document.used_text]))
+		text_str := string(document.text[:document.used_text])
+		err = index_parsed_file(document.uri, document.ast, text_str)
+		workspace_index_update_file_from_ast(document.fullpath, document.ast, text_str, config)
+		when_const_cache_invalidate_dir(filepath.dir(document.fullpath))
 	}
 	return err
 }
@@ -381,6 +390,8 @@ document_close :: proc(uri_string: string) -> common.Error {
 	if err := remove_index_file(disk_uri); err != .None {
 		return err
 	}
+	workspace_index_update_file_from_disk(disk_uri.path, &common.config)
+	when_const_cache_invalidate_dir(filepath.dir(disk_uri.path))
 	if data, err := os.read_entire_file(disk_uri.path, context.temp_allocator); err == nil {
 		return index_file(disk_uri, string(data))
 	}
