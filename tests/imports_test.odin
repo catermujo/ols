@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 
 import "src:common"
@@ -59,8 +60,16 @@ unused_imports_on_change_preserves_previous_behavior :: proc(t: ^testing.T) {
 	setup_diagnostics()
 	defer teardown_diagnostics()
 
+	sync.guard(&when_docs_global_test_mutex)
+	old_documents := server.document_storage.documents
+	old_free_allocators := server.document_storage.free_allocators
 	server.document_storage.documents = make(map[string]server.Document)
-	defer server.document_storage_shutdown()
+	server.document_storage.free_allocators = nil
+	defer {
+		server.document_storage_shutdown()
+		server.document_storage.documents = old_documents
+		server.document_storage.free_allocators = old_free_allocators
+	}
 
 	builtin_path := server.get_builtin_path()
 	defer delete(builtin_path)
@@ -192,4 +201,61 @@ main :: proc() {
 	if got := len(capture.data); got != 0 {
 		testing.expectf(t, false, "expected rejected didChange to publish nothing, got %d bytes", got)
 	}
+}
+
+@(test)
+find_unused_imports_syntactic_respects_using_stmt :: proc(t: ^testing.T) {
+	sync.guard(&when_docs_global_test_mutex)
+	config := common.Config {
+		collections = make(map[string]string),
+	}
+	defer delete(config.collections)
+
+	old_documents := server.document_storage.documents
+	old_free_allocators := server.document_storage.free_allocators
+	server.document_storage.documents = make(map[string]server.Document)
+	server.document_storage.free_allocators = nil
+	defer {
+		server.document_storage_shutdown()
+		server.document_storage.documents = old_documents
+		server.document_storage.free_allocators = old_free_allocators
+	}
+
+	builtin_path := server.get_builtin_path()
+	defer delete(builtin_path)
+
+	server.setup_index(builtin_path)
+	defer server.free_index()
+
+	fullpath, path_error := filepath.abs(".", context.temp_allocator)
+	if !testing.expectf(t, path_error == nil, "failed to create test path: %v", path_error) do return
+	test_path, join_error := filepath.join({fullpath, "ols-using-import-test", "main.odin"}, context.temp_allocator)
+	if !testing.expectf(t, join_error == nil, "failed to join test path: %v", join_error) do return
+
+	uri := common.create_uri(test_path, context.temp_allocator)
+	when ODIN_OS == .Windows {
+		uri.uri = strings.concatenate({"file:///", strings.trim_prefix(uri.uri, "file://")}, context.temp_allocator)
+	}
+	text := strings.clone(`package test
+
+import "./foo"
+import "./bar"
+import "./baz"
+import "./unused"
+
+main :: proc() {
+	using foo
+	using bar, baz
+}
+`)
+	if !testing.expect_value(t, server.document_open(uri.uri, text, &config, nil), common.Error.None) do return
+	defer server.document_close(uri.uri)
+
+	document := server.document_get(uri.uri)
+	if !testing.expect(t, document != nil) do return
+	defer server.document_release(document)
+
+	unused := server.find_unused_imports_syntactic(document)
+	if !testing.expect_value(t, len(unused), 1) do return
+	testing.expect_value(t, unused[0].base, "unused")
 }

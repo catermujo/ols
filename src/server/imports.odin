@@ -118,3 +118,48 @@ find_unused_imports :: proc(document: ^Document, allocator := context.temp_alloc
 
 	return unused[:]
 }
+
+find_unused_imports_syntactic :: proc(document: ^Document, allocator := context.temp_allocator) -> []Package {
+	if document.ast.syntax_error_count > 0 do return nil
+
+	// Diagnostics only need a conservative answer. Package names are used as
+	// selector bases or in `using` statements, so this avoids resolving every import on document open.
+	used := make(map[string]bool, context.temp_allocator)
+	for imp in document.imports {
+		if imp.import_decl != nil && imp.import_decl.is_using {
+			used[imp.base] = true
+		} else if imp.base not_in used {
+			used[imp.base] = false
+		}
+	}
+
+	visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
+		if node == nil do return nil
+		#partial switch n in node.derived {
+		case ^ast.Selector_Expr:
+			if base, ok := n.expr.derived.(^ast.Ident); ok {
+				used := cast(^map[string]bool)visitor.data
+				if base.name in used^ do used^[base.name] = true
+			}
+		case ^ast.Using_Stmt:
+			used := cast(^map[string]bool)visitor.data
+			for expr in n.list {
+				if ident, ok := expr.derived.(^ast.Ident); ok && ident.name in used^ {
+					used^[ident.name] = true
+				}
+			}
+		}
+		return visitor
+	}
+	visitor := ast.Visitor {visit = visit, data = &used}
+	for decl in document.ast.decls do ast.walk(&visitor, decl)
+
+	unused := make([dynamic]Package, allocator)
+	for imp in document.imports {
+		if imp.base != "_" && !used[imp.base] {
+			append(&unused, imp)
+		}
+	}
+
+	return unused[:]
+}

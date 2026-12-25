@@ -186,8 +186,14 @@ document_open :: proc(uri_string: string, text: string, config: ^common.Config, 
 
 		document_setup(document)
 
-		if err := document_refresh(document, config, writer); err != .None {
+		err := document_refresh(document, config, writer)
+		if err != .None {
 			return err
+		}
+		if document.ast.syntax_error_count == 0 {
+			if err := index_parsed_file(document.uri, document.ast, string(document.text[:document.used_text])); err != .None {
+				return err
+			}
 		}
 	} else {
 		document_storage.next_session += 1
@@ -203,8 +209,14 @@ document_open :: proc(uri_string: string, text: string, config: ^common.Config, 
 
 		document_setup(&document)
 
-		if err := document_refresh(&document, config, writer); err != .None {
+		err := document_refresh(&document, config, writer)
+		if err != .None {
 			return err
+		}
+		if document.ast.syntax_error_count == 0 {
+			if err := index_parsed_file(document.uri, document.ast, string(document.text[:document.used_text])); err != .None {
+				return err
+			}
 		}
 
 		document_storage.documents[strings.clone(uri.path)] = document
@@ -266,12 +278,12 @@ document_apply_changes :: proc(
 
 	document := &document_storage.documents[uri.path]
 
-	document.version = version
-
-	if !document.client_owned {
-		log.errorf("Client called change on an document not opened: %v ", document.uri.path)
+	if document == nil || !document.client_owned {
+		log.warnf("Client called change on a document that was never opened: %v", uri.path)
 		return .InvalidRequest
 	}
+
+	document.version = version
 
 	for change in changes {
 		//for some reason sublime doesn't seem to care even if i tell it to do incremental sync
@@ -326,7 +338,11 @@ document_apply_changes :: proc(
 		}
 	}
 
-	return document_refresh(document, config, writer)
+	err := document_refresh(document, config, writer)
+	if err == .None && document.ast.syntax_error_count == 0 {
+		err = index_parsed_file(document.uri, document.ast, string(document.text[:document.used_text]))
+	}
+	return err
 }
 
 document_close :: proc(uri_string: string) -> common.Error {
@@ -344,6 +360,7 @@ document_close :: proc(uri_string: string) -> common.Error {
 		log.errorf("Client called close on a document that was never opened: %v ", uri.path)
 		return .InvalidRequest
 	}
+	disk_uri := common.create_uri(uri.path, context.temp_allocator)
 
 	document_free_allocator(document.allocator)
 	document.allocator = nil
@@ -360,6 +377,13 @@ document_close :: proc(uri_string: string) -> common.Error {
 	}
 
 	document.used_text = 0
+
+	if err := remove_index_file(disk_uri); err != .None {
+		return err
+	}
+	if data, err := os.read_entire_file(disk_uri.path, context.temp_allocator); err == nil {
+		return index_file(disk_uri, string(data))
+	}
 
 	return .None
 }
@@ -378,16 +402,10 @@ document_refresh :: proc(document: ^Document, config: ^common.Config, writer: ^W
 		return .None
 	}
 
-	path := document.uri.path
+	document_uri := document.uri.uri
 
-	when ODIN_OS == .Windows {
-		path = common.get_case_sensitive_path(path, context.temp_allocator)
-	}
-
-	uri := common.create_uri(path, context.temp_allocator)
-
-	remove_diagnostics(.Syntax, uri.uri)
-	remove_diagnostics(.Unused, uri.uri)
+	remove_diagnostics(.Syntax, document_uri)
+	remove_diagnostics(.Unused, document_uri)
 
 	if writer != nil && config.enable_parser_errors {
 		document.diagnosed_errors = true
@@ -395,7 +413,7 @@ document_refresh :: proc(document: ^Document, config: ^common.Config, writer: ^W
 		for error, i in errors {
 			add_diagnostics(
 				.Syntax,
-				uri.uri,
+				document_uri,
 				Diagnostic {
 					range = common.Range {
 						start = common.Position{line = error.line - 1, character = 0},
@@ -418,10 +436,10 @@ current_errors: [dynamic]ParserError
 
 parser_error_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
 	error := ParserError {
-		line    = pos.line,
-		column  = pos.column,
-		file    = pos.file,
-		offset  = pos.offset,
+		line    = int(pos.line),
+		column  = int(pos.column),
+		file    = tokenizer.file_path(pos.file),
+		offset  = int(pos.offset),
 		message = fmt.tprintf(msg, ..args),
 	}
 	append(&current_errors, error)
@@ -442,6 +460,8 @@ parse_document :: proc(document: ^Document, config: ^common.Config) -> ([]Parser
 	invalidate_document_symbol_cache(document)
 	virtual.arena_free_all(document.allocator)
 
+	previous_allocator := context.allocator
+	defer context.allocator = previous_allocator
 	context.allocator = virtual.arena_allocator(document.allocator)
 
 	dir := filepath.base(filepath.dir(document.fullpath))
@@ -458,6 +478,10 @@ parse_document :: proc(document: ^Document, config: ^common.Config) -> ([]Parser
 		fullpath = document.fullpath,
 		src      = string(document.text[:document.used_text]),
 		pkg      = pkg,
+	}
+	if common.has_ignore_file_tag(document.ast.src) {
+		document.imports = nil
+		return nil, true
 	}
 
 	parse_file(&p, &document.ast)
@@ -539,10 +563,6 @@ parse_imports :: proc(document: ^Document, config: ^common.Config) {
 
 			append(&imports, import_)
 		}
-	}
-
-	for imp in imports {
-		try_build_package(imp.name)
 	}
 
 	try_build_package(document.package_name)

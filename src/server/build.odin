@@ -146,6 +146,14 @@ append_packages :: proc(
 		}
 
 		if filepath.ext(info.name) == ".odin" {
+			if data, err := os.read_entire_file(info.fullpath, runtime.default_allocator()); err == nil {
+				ignored := common.has_ignore_file_tag(string(data)) ||
+				           file_when_tags_exclude(string(data), info.fullpath)
+				delete(data, runtime.default_allocator())
+				if ignored {
+					continue
+				}
+			}
 			dir := filepath.dir(info.fullpath)
 			if !slice.contains(pkgs[:], dir) {
 				append(pkgs, strings.clone(dir, allocator))
@@ -154,9 +162,13 @@ append_packages :: proc(
 	}
 }
 
-should_collect_file :: proc(file_tags: parser.File_Tags) -> bool {
+should_collect_file :: proc(file_tags: parser.File_Tags, file: ast.File, when_expr_map: map[string]When_Expr) -> bool {
 	if file_tags.ignore {
 		return false
+	}
+	for tag in file.tags {
+		condition, found := resolve_file_when_tag(tag.text, when_expr_map)
+		if found && !condition do return false
 	}
 
 	if len(file_tags.build) > 0 {
@@ -221,6 +233,9 @@ try_build_package :: proc(pkg_name: string) {
 				log.errorf("failed to read entire file for indexing %v: %v", fullpath, err)
 				continue
 			}
+			if common.has_ignore_file_tag(string(data)) || file_when_tags_exclude(string(data), fullpath) {
+				continue
+			}
 
 			p := parser.Parser {
 				flags = {.Optional_Semicolons},
@@ -250,10 +265,13 @@ try_build_package :: proc(pkg_name: string) {
 
 			ok := parse_file(&p, &file)
 
-			if !ok {
+			// OLS builtin stubs intentionally contain declarations the parser cannot fully check.
+			if !ok || (!is_ols_builtin_file(fullpath) &&
+			   (file.syntax_error_count > 0 || file.pkg_decl == nil)) {
 				if !is_ols_builtin_file(fullpath) {
-					log.errorf("error in parse file for indexing %v", fullpath)
+					log.warnf("skipping symbol indexing for %v after parse failure", fullpath)
 				}
+				runtime.arena_free_all(&arena)
 				continue
 			}
 
@@ -282,6 +300,10 @@ remove_index_file :: proc(uri: common.Uri) -> common.Error {
 	invalidate_document_symbol_caches()
 
 	for k, &v in indexer.index.collection.packages {
+		if aliases, found := v.import_aliases_by_file[fullpath]; found {
+			delete(aliases)
+			delete_key(&v.import_aliases_by_file, fullpath)
+		}
 		for k2, v2 in v.symbols {
 			if strings.equal_fold(corrected_uri.uri, v2.uri) {
 				free_symbol(v2, indexer.index.collection.allocator)
@@ -302,9 +324,61 @@ remove_index_file :: proc(uri: common.Uri) -> common.Error {
 	return .None
 }
 
+apply_index_file :: proc(fullpath: string, file: ast.File, ignored: bool) -> common.Error {
+	defer clear_index_cache()
+
+	corrected_uri := common.create_uri(fullpath, context.temp_allocator)
+	invalidate_document_symbol_caches()
+
+	for k, &v in indexer.index.collection.packages {
+		if aliases, found := v.import_aliases_by_file[fullpath]; found {
+			delete(aliases)
+			delete_key(&v.import_aliases_by_file, fullpath)
+		}
+		for k2, v2 in v.symbols {
+			if corrected_uri.uri == v2.uri {
+				free_symbol(v2, indexer.index.collection.allocator)
+				delete_key(&v.symbols, k2)
+			}
+		}
+
+		for method, &symbols in v.methods {
+			for i := len(symbols) - 1; i >= 0; i -= 1 {
+				#no_bounds_check symbol := symbols[i]
+				if corrected_uri.uri == symbol.uri {
+					unordered_remove(&symbols, i)
+				}
+			}
+		}
+		delete_key(&v.doc, corrected_uri.uri)
+		delete_key(&v.comment, corrected_uri.uri)
+	}
+	if ignored {
+		return .None
+	}
+
+	if ret := collect_symbols(&indexer.index.collection, file, corrected_uri.uri); ret != .None {
+		log.errorf("failed to collect symbols on save %v", ret)
+	}
+
+	return .None
+}
+
+index_parsed_file :: proc(uri: common.Uri, file: ast.File, text: string) -> common.Error {
+	spall.trace(#procedure, uri.path)
+
+	fullpath := uri.path
+	when ODIN_OS == .Windows {
+		correct := common.get_case_sensitive_path(fullpath, context.temp_allocator)
+		fullpath, _ = filepath.replace_separators(correct, '/', context.temp_allocator)
+	}
+
+	ignored := common.has_ignore_file_tag(text) || file_when_tags_exclude(text, fullpath)
+	return apply_index_file(fullpath, file, ignored)
+}
+
 index_file :: proc(uri: common.Uri, text: string) -> common.Error {
 	ok: bool
-	defer clear_index_cache()
 
 	spall.trace(#procedure, uri.path)
 
@@ -339,46 +413,29 @@ index_file :: proc(uri: common.Uri, text: string) -> common.Error {
 		src      = text,
 		pkg      = pkg,
 	}
+	ignored := common.has_ignore_file_tag(text) || file_when_tags_exclude(text, fullpath)
 
-	if !parse_file(&p, &file, context.temp_allocator) || file.syntax_error_count > 0 {
-		if !is_ols_builtin_file(fullpath) {
-			log.errorf("error in parse file for indexing %v", fullpath)
-		}
-		return .None
-	}
+	if !ignored {
+		allocator := context.allocator
+		context.allocator = context.temp_allocator
+		defer context.allocator = allocator
 
-	corrected_uri := common.create_uri(fullpath, context.temp_allocator)
-	invalidate_document_symbol_caches()
-
-	for k, &v in indexer.index.collection.packages {
-		for k2, v2 in v.symbols {
-			if corrected_uri.uri == v2.uri {
-				free_symbol(v2, indexer.index.collection.allocator)
-				delete_key(&v.symbols, k2)
+		ok = parse_file(&p, &file, context.temp_allocator)
+		if !ok || file.syntax_error_count > 0 {
+			if !is_ols_builtin_file(fullpath) {
+				log.errorf("error in parse file for indexing %v", fullpath)
 			}
-		}
-
-		for method, &symbols in v.methods {
-			for i := len(symbols) - 1; i >= 0; i -= 1 {
-				#no_bounds_check symbol := symbols[i]
-				if corrected_uri.uri == symbol.uri {
-					unordered_remove(&symbols, i)
-				}
-			}
+			return .None
 		}
 	}
 
-	if ret := collect_symbols(&indexer.index.collection, file, corrected_uri.uri); ret != .None {
-		log.errorf("failed to collect symbols on save %v", ret)
-	}
-
-	return .None
+	return apply_index_file(fullpath, file, ignored)
 }
 
 
 setup_index :: proc(builtin_path: string) {
-	build_cache.loaded_pkgs = make(map[string]PackageCacheInfo, 50)
-	symbol_collection := make_symbol_collection(&common.config)
+	build_cache.loaded_pkgs = make(map[string]PackageCacheInfo, 50, context.allocator)
+	symbol_collection := make_symbol_collection(&common.config, context.allocator)
 	indexer.index = make_memory_index(symbol_collection)
 
 	try_build_package(builtin_path)
